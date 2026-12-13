@@ -1,0 +1,629 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SAD Linux — Samsung Galaxy S6 上的 mainline Linux</title>
+<meta name="description" content="SAD Linux：把 2015 年的 Samsung Galaxy S6（Exynos 7420 + 外挂 Qualcomm MDM9635）跑成一台能打电话、能上 4G、能拍照的 Debian 13 桌面。全部驱动已打通。">
+<meta name="theme-color" content="#1e1e1e">
+<meta property="og:title" content="SAD Linux — Samsung Galaxy S6 上的 mainline Linux">
+<meta property="og:description" content="全部驱动已打通：前后摄、外挂 MDM9635 基带（4G/VoLTE/SMS）、WiFi、指纹、蓝牙、音频、显示。">
+<meta property="og:image" content="images/sad-linux-fastfetch.png">
+<meta property="og:type" content="website">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🐧</text></svg>">
+<style>
+  /* ── 配色取自 fastfetch 那套 256 色 ─────────────────────────────
+     242 灰黑羽毛 → #6c6c6c    37 白肚皮 → #e5e5e5
+     214 橙嘴脚   → #ffaf00    203 珊瑚红 → #ff5f5f
+     ───────────────────────────────────────────────────────────── */
+  :root {
+    --bg:        #1e1e1e;
+    --bg-soft:   #252525;
+    --bg-card:   #2a2a2a;
+    --border:    #3a3a3a;
+    --fg:        #e5e5e5;
+    --fg-dim:    #9a9a9a;
+    --fg-faint:  #6c6c6c;
+    --coral:     #ff5f5f;
+    --orange:    #ffaf00;
+    --green:     #5fdf8f;
+    --blue:      #5fafdf;
+    /* 纯 ASCII / 代码用等宽 */
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code",
+            "DejaVu Sans Mono", Menlo, Consolas, monospace;
+    /* 含中文的文本必须用这套：末尾的 sans-serif 才能让 fontconfig
+       回退到真正带 CJK 字形的字体（某些发行版只有一两个 CJK 家族，
+       写死 "Noto Sans CJK SC" 反而匹配不到）。 */
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+            "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC",
+            "Source Han Sans SC", "WenQuanYi Zen Hei", sans-serif;
+    --maxw: 1080px;
+  }
+
+  * { box-sizing: border-box; }
+
+  html { scroll-behavior: smooth; }
+
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font-family: var(--sans);
+    font-size: 16px;
+    line-height: 1.7;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  a { color: var(--coral); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+
+  code {
+    font-family: var(--mono);
+    font-size: .9em;
+    background: #333;
+    padding: .12em .4em;
+    border-radius: 4px;
+    color: var(--orange);
+  }
+
+  .wrap { max-width: var(--maxw); margin: 0 auto; padding: 0 24px; }
+
+  /* ── 顶部导航 ── */
+  nav {
+    position: sticky; top: 0; z-index: 10;
+    background: rgba(30,30,30,.88);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+  }
+  nav .wrap {
+    display: flex; align-items: center; gap: 24px;
+    height: 56px; font-size: 14px;
+  }
+  nav .brand { font-family: var(--mono); }
+  nav ul { font-family: var(--sans); }
+  nav .brand { color: var(--coral); font-weight: 700; letter-spacing: .04em; }
+  nav .brand span { color: var(--fg-faint); font-weight: 400; }
+  nav ul { display: flex; gap: 20px; list-style: none; margin: 0 0 0 auto; padding: 0; }
+  nav ul a { color: var(--fg-dim); }
+  nav ul a:hover { color: var(--coral); text-decoration: none; }
+  @media (max-width: 720px) { nav ul { display: none; } }
+
+  /* ── Hero ── */
+  header.hero {
+    padding: 72px 0 56px;
+    border-bottom: 1px solid var(--border);
+    background:
+      radial-gradient(900px 380px at 50% -12%, rgba(255,95,95,.10), transparent 70%),
+      var(--bg);
+  }
+  .hero-grid {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 40px;
+    align-items: center;
+  }
+  pre.penguin {
+    margin: 0;
+    font-family: var(--mono);
+    font-size: 11px;
+    line-height: 1.16;
+    color: var(--fg-faint);
+    white-space: pre;
+    user-select: none;
+  }
+  pre.penguin .w { color: var(--fg); }
+  pre.penguin .o { color: var(--orange); }
+  pre.penguin .r { color: var(--coral); }
+
+  h1 {
+    margin: 0 0 12px;
+    font-family: var(--mono);
+    font-size: clamp(28px, 5vw, 46px);
+    line-height: 1.15;
+    letter-spacing: -.01em;
+    color: var(--coral);
+  }
+  h1 small {
+    display: block;
+    font-size: .34em;
+    letter-spacing: .18em;
+    color: var(--fg-faint);
+    font-weight: 400;
+    margin-bottom: 10px;
+    text-transform: uppercase;
+  }
+  h1 .ver {
+    font-size: .62em;
+    color: var(--orange);
+    letter-spacing: 0;
+    margin-left: .12em;
+  }
+  .tagline {
+    font-family: var(--mono);
+    font-size: clamp(12px, 1.7vw, 15px);
+    letter-spacing: .22em;
+    text-transform: uppercase;
+    color: var(--fg-faint);
+    margin: 0 0 20px;
+  }
+
+  .lede {
+    font-size: 17px;
+    color: var(--fg);
+    margin: 0 0 6px;
+    max-width: 60ch;
+  }
+  .lede-sub { color: var(--fg-dim); font-size: 15px; margin: 0; }
+
+  .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 22px; }
+  .badge {
+    font-family: var(--sans); font-size: 12.5px;
+    border: 1px solid var(--border); background: var(--bg-card);
+    padding: 4px 11px; border-radius: 999px; color: var(--fg-dim);
+  }
+  .badge b { color: var(--orange); font-weight: 600; }
+
+  @media (max-width: 860px) {
+    .hero-grid { grid-template-columns: 1fr; gap: 28px; }
+    pre.penguin { font-size: 9px; }
+    header.hero { padding: 44px 0 36px; }
+  }
+
+  /* ── 通用小节 ── */
+  section { padding: 64px 0; border-bottom: 1px solid var(--border); }
+  section:last-of-type { border-bottom: none; }
+
+  h2 {
+    font-family: var(--sans);
+    font-size: 13px;
+    letter-spacing: .16em;
+    text-transform: uppercase;
+    color: var(--fg-faint);
+    margin: 0 0 28px;
+    font-weight: 600;
+  }
+  h2::before { content: "## "; color: var(--coral); }
+
+  h3 {
+    font-size: 17px; margin: 0 0 8px; color: var(--fg);
+    font-family: var(--sans); font-weight: 600;
+  }
+
+  /* ── 驱动状态卡 ── */
+  .cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+    gap: 14px;
+  }
+  .card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 18px 20px;
+    transition: border-color .15s, transform .15s;
+  }
+  .card:hover { border-color: #4d4d4d; transform: translateY(-1px); }
+  .card .name {
+    display: flex; align-items: baseline; gap: 9px;
+    font-family: var(--sans); font-size: 14.5px; font-weight: 700;
+    color: var(--fg); margin-bottom: 7px;
+  }
+  .card .name .tick { color: var(--green); font-size: 13px; }
+  .card p { margin: 0; font-size: 14px; color: var(--fg-dim); line-height: 1.6; }
+  .card p b { color: var(--fg); font-weight: 600; }
+  .card p em { color: var(--orange); font-style: normal; font-family: var(--mono); font-size: .93em; }
+
+  /* ── 截图 ── */
+  .shot {
+    display: block; margin: 0 auto;
+    max-width: 820px; width: 100%;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+  .caption {
+    text-align: center; color: var(--fg-faint);
+    font-size: 13.5px; margin-top: 14px; font-family: var(--sans);
+  }
+
+  /* ── 技术点 ── */
+  .tech { display: grid; gap: 0; }
+  .tech details {
+    border-bottom: 1px solid var(--border);
+    padding: 18px 0;
+  }
+  .tech details:last-child { border-bottom: none; }
+  .tech summary {
+    cursor: pointer; font-family: var(--sans); font-size: 15px;
+    color: var(--fg); list-style: none; display: flex; gap: 10px; align-items: baseline;
+  }
+  .tech summary::-webkit-details-marker { display: none; }
+  .tech summary::before {
+    content: "▸"; color: var(--coral); font-size: 12px;
+    transition: transform .15s; display: inline-block;
+  }
+  .tech details[open] summary::before { transform: rotate(90deg); }
+  .tech details[open] summary { color: var(--orange); }
+  .tech .body { padding: 12px 0 4px 22px; color: var(--fg-dim); font-size: 14.5px; }
+  .tech .body p { margin: 0 0 10px; }
+  .tech .body p:last-child { margin-bottom: 0; }
+  .tech .body strong { color: var(--fg); }
+
+  /* ── 数据条 ── */
+  .stats {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 1px; background: var(--border);
+    border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
+  }
+  .stat { background: var(--bg-card); padding: 22px 18px; text-align: center; }
+  .stat .n {
+    font-family: var(--mono); font-size: 30px; font-weight: 700;
+    color: var(--coral); line-height: 1; display: block;
+  }
+  .stat .l {
+    font-size: 12.5px; color: var(--fg-faint); margin-top: 7px;
+    font-family: var(--sans); letter-spacing: .05em;
+  }
+
+  /* ── 表格 ── */
+  table { width: 100%; border-collapse: collapse; font-size: 14.5px; }
+  th, td { text-align: left; padding: 11px 14px; border-bottom: 1px solid var(--border); }
+  th { color: var(--fg-faint); font-weight: 600; font-family: var(--sans); font-size: 12.5px;
+       letter-spacing: .06em; text-transform: uppercase; }
+  td { color: var(--fg-dim); }
+  td code { font-size: 13px; }
+  tr:last-child td { border-bottom: none; }
+  .scroll { overflow-x: auto; }
+
+  /* ── 链接块 ── */
+  .links { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+  .link {
+    display: block; padding: 18px 20px; border-radius: 10px;
+    background: var(--bg-card); border: 1px solid var(--border);
+    transition: border-color .15s, background .15s;
+  }
+  .link:hover { border-color: var(--coral); text-decoration: none; background: #2e2a2a; }
+  .link .t { font-family: var(--sans); font-size: 14.5px; color: var(--fg); font-weight: 700; }
+  .link .d { font-size: 13.5px; color: var(--fg-faint); margin-top: 4px; }
+
+  /* ── 页脚 ── */
+  footer {
+    padding: 44px 0 64px; color: var(--fg-faint);
+    font-size: 13.5px; font-family: var(--sans); text-align: center;
+    border-top: 1px solid var(--border);
+  }
+  footer .sad { color: var(--coral); }
+  footer p { margin: 0 0 8px; }
+</style>
+</head>
+<body>
+
+<nav>
+  <div class="wrap">
+    <span class="brand">SAD<span>Linux</span></span>
+    <ul>
+      <li><a href="#status">驱动状态</a></li>
+      <li><a href="#shot">截图</a></li>
+      <li><a href="#tech">技术细节</a></li>
+      <li><a href="#docs">文档</a></li>
+      <li><a href="https://github.com/yaxiaiyuting/sad-linux">GitHub →</a></li>
+    </ul>
+  </div>
+</nav>
+
+<header class="hero">
+  <div class="wrap hero-grid">
+    <pre class="penguin">          .--------.
+        .'          '.
+       /  ____  ____  \
+      |  ( _o )( o_ )  |
+      |     \____/     |
+     /|    .'    '.    |\
+    / |   /        \   | \
+   |  |  |          |  |  |
+   |  |  |          |  |  |
+   |  \  \          /  /  |
+    \  '. '.      .' .'  /
+     '._  '--------'  _.'
+        /===\    /===\
+       `----'    `----'
+
+<span class="r">           SAD Linux</span>
+<span class="r">   Samsung Actually Disaster</span></pre>
+
+    <div>
+      <h1><small>Samsung Galaxy S6</small>SAD Linux <span class="ver">1.0</span></h1>
+      <p class="tagline">Samsung Actually Disaster</p>
+      <p class="lede">
+        把一台 2015 年的国行电信版 Galaxy S6（Exynos 7420 + <strong>外挂</strong> Qualcomm MDM9635）
+        跑成一台能打电话、能发短信、能上 4G、能拍照的
+        <strong>Debian 13 桌面系统</strong>。
+      </p>
+      <p class="lede-sub">
+        Mainline Linux 7.4-rc5（非 vendor 内核）· GNOME 48 Wayland · Mesa 25 panfrost
+      </p>
+
+      <div class="badges">
+        <span class="badge">内核 <b>7.4.0-rc5</b></span>
+        <span class="badge">用户态 <b>Debian 13 trixie</b></span>
+        <span class="badge">桌面 <b>GNOME 48.7</b></span>
+        <span class="badge">驱动 <b>全部打通</b></span>
+        <span class="badge">版本 <b>v1.0</b></span>
+      </div>
+    </div>
+  </div>
+</header>
+
+<section id="status">
+  <div class="wrap">
+    <h2>驱动状态：全部打通</h2>
+    <div class="cards">
+
+      <div class="card">
+        <div class="name"><span class="tick">✅</span>外挂基带 MDM9635</div>
+        <p>HSIC + PCIe/MHI。4G LTE 实网、<b>VoLTE 双向高清通话</b>、SMS-over-IMS、多星座 GNSS。
+        连续拷机 <b>4 小时 41 分</b>零崩溃。</p>
+      </div>
+
+      <div class="card">
+        <div class="name"><span class="tick">✅</span>后摄 S5K2P2 Rev.3</div>
+        <p>配 S5C73C2 EVT1 + AK7345 对焦 + Rumba 防抖。CSIS0 版本字
+        <em>0x9000000d</em>（与 CSIS1 不同，按端口分别校验）。
+        两档 RAW10 DMA：<b>2664×1500</b> / <b>5328×3000</b>。</p>
+      </div>
+
+      <div class="card">
+        <div class="name"><span class="tick">✅</span>前摄 S5K4E6 EVT1</div>
+        <p>CSIS1/FLITE1，版本字 <em>0x9000100d</em>。RAW10、libcamera SoftISP、
+        GNOME Snapshot。Bayer 实测定为 <b>GRBG</b>。</p>
+      </div>
+
+      <div class="card">
+        <div class="name"><span class="tick">✅</span>WiFi BCM4358</div>
+        <p>PCIe0。长跑 <b>4 小时 36 分 / 36,436 组采样</b>，
+        配置 ID 全程可读，<code>msgbuf</code> 超时 <b>0</b>。摄像头取流期间连接保持在线。</p>
+      </div>
+
+      <div class="card">
+        <div class="name"><span class="tick">✅</span>指纹 VFS7xxx</div>
+        <p>Synaptics Validity + Trustonic <code>t-base-302A</code> →
+        <code>fprintd</code> → <code>pam_fprintd</code> → GTK4。
+        真机录入 + 识别通过。</p>
+      </div>
+
+      <div class="card">
+        <div class="name"><span class="tick">✅</span>音频 WM1840 + MAX98505</div>
+        <p>物理外放、听筒、主麦/副麦/耳机麦。麦克风 <b>SNR &gt; 40 dB</b>。</p>
+      </div>
+
+      <div class="card">
+        <div class="name"><span class="tick">✅</span>显示 DECON7 + DSIM</div>
+        <p><b>1440×2560 @ 60 Hz</b>，单通道 DSI。GPU 是
+        Mali-T760 MP8 + panfrost + Mesa 25。</p>
+      </div>
+
+      <div class="card">
+        <div class="name"><span class="tick">✅</span>蓝牙 BCM4358</div>
+        <p>UART 接法，<code>hci0</code> UP RUNNING，出厂 MAC 恢复。</p>
+      </div>
+
+      <div class="card">
+        <div class="name"><span class="tick">✅</span>触摸与熄屏唤醒</div>
+        <p><code>powerkeyd</code> v4：电源键与 Home 键可靠唤醒，与 Mutter / logind 无竞态。</p>
+      </div>
+
+      <div class="card">
+        <div class="name"><span class="tick">✅</span>桌面电话与短信</div>
+        <p>Debian 官方 <code>gnome-calls</code> + <code>chatty</code>，来电直达桌面。</p>
+      </div>
+
+      <div class="card">
+        <div class="name"><span class="tick">✅</span>zram 多级压缩</div>
+        <p>主 lz4 + 二级 lz4hc，冷页每小时重压缩，实测 <b>−20.5%</b>。
+        无头模式可用内存 204 MB → <b>2438 MB</b>。</p>
+      </div>
+
+      <div class="card">
+        <div class="name"><span class="tick">✅</span>终端主题</div>
+        <p><code>rootfs/sad-linux/</code>：17×29 死鱼眼企鹅 fastfetch 横幅，
+        开终端自动跑简版，<code>sad-fetch</code> 看全版 22 字段。</p>
+      </div>
+
+    </div>
+  </div>
+</section>
+
+<section id="shot">
+  <div class="wrap">
+    <h2>真机截图</h2>
+    <img class="shot" src="images/sad-linux-fastfetch.png"
+         alt="SAD Linux 1.0 在 Galaxy S6 上的 fastfetch 输出：死鱼眼企鹅 + 设备信息">
+    <p class="caption">开终端自动显示 · 17 行企鹅与 14 行字段齐平 · <code>sad-fetch</code> 看全版</p>
+  </div>
+</section>
+
+<section id="tech">
+  <div class="wrap">
+    <h2>几个不好啃的技术点</h2>
+    <div class="tech">
+
+      <details>
+        <summary>外挂基带没有自己的 flash：每次上电都要灌 61.5 MB 固件</summary>
+        <div class="body">
+          <p>MDM9635 是 <strong>flashless</strong> 设计。每次上电，AP 必须通过 HSIC 用
+          Sahara 协议把 12 个镜像（共 <strong>61.5 MB</strong>）传进基带的内存，
+          之后 modem 才会在 PCIe 上现身。</p>
+          <p>完整冷启动要 <strong>250–300 秒</strong>，所以超时从默认值改成了 900 秒。
+          数据面走 PCIe0 + MHI + rmnet，控制面是 QMI。</p>
+          <p>曾把日志里的 <code>RESET_RESP</code> 误读成"基带在反复重启"，
+          实际那是 <strong>Sahara 协议层的会话收尾</strong>；
+          真正的周期性事件是基带自己在做运行期 EFS 回写。</p>
+        </div>
+      </details>
+
+      <details>
+        <summary>后摄和前摄的 CSIS 版本字不一样：0x9000000d vs 0x9000100d</summary>
+        <div class="body">
+          <p>驱动原本期望两个端口都读 <code>0x9000100d</code>，但 CSIS0 实测
+          <code>0x9000000d</code>，于是安全退出（<code>-ENODEV</code>）。</p>
+          <p>差在低 16 位的 <strong>bit 12</strong>（<code>0x1000</code>）。
+          查厂版 v3.4 驱动确认：<strong>同一套驱动控制两个端口</strong>，
+          配置、复位、时钟、D-PHY 寄存器布局完全一致 ——
+          所以这不是"寄存器没初始化好"，而是<strong>两个端口的版本字本来就不一样</strong>。</p>
+          <p>正确做法是<strong>按端口分别校验</strong>，而不是把期望值硬改成实测值蒙过去。</p>
+        </div>
+      </details>
+
+      <details>
+        <summary>WiFi 的"失联"其实分两种：无线关联中断 ≠ PCIe 链路死亡</summary>
+        <div class="body">
+          <p>症状看起来一样（网断了），但根因完全不同：</p>
+          <p><strong>① 无线关联中断</strong> —— wpa_supplicant 报断开，但 PCIe 配置空间可读、
+          MSI 中断在涨。<br>
+          <strong>② PCIe 链路死亡</strong> —— <code>setpci</code> 读端点与根端口都返回
+          <code>0xffffffff</code>，MSI 冻结。</p>
+          <p>判据：在断开的时间窗口里同时采样 PCIe 配置 ID 和 MSI 计数。
+          实测 11 次断开全部属于 ①，PCIe 那一侧干干净净。</p>
+          <p>另一个坑：日志里"每 2 秒一条超时"不是周期故障，而是
+          <code>MSGBUF_IOCTL_RESP_TIMEOUT = 2000ms</code> —— 驱动自己的单条 dcmd 等待上限。</p>
+        </div>
+      </details>
+
+      <details>
+        <summary>CMU_FSYS1 共享时钟：一个时钟 ID 撞号能让根分区变只读</summary>
+        <div class="body">
+          <p>PCIe0、PCIe1、UFS、dwc3 USB 都在 <strong>CMU_FSYS1</strong> 这个时钟域里。
+          DTS 里一旦把 `pcie1` 的时钟 ID 写错，就会撞上 UFS PHY 的时钟。</p>
+          <p>早期 <code>unbind 157b0000.pcie</code> 会让 UFS 掉时钟，
+          根分区直接 remount read-only。真正的原因有三层：</p>
+          <p>① DTS 把属于 <code>CMU_TOP1</code> 的宏 ID（10/11/12）传给了 <code>&amp;clock_fsys1</code>，
+          其中 ID 11 正好是 UFS 的 <code>OSCCLK_PHY_CLKOUT_EMBEDDED_COMBO_PHY</code>；<br>
+          ② 门控掩码里混进了 UFS 专属的 <code>BIT(18)</code>/<code>BIT(27)</code>；<br>
+          ③ MSI 排空循环读的是 <code>IRQ_PULSE</code> 而不是 <code>IRQ_LEVEL</code>。</p>
+        </div>
+      </details>
+
+      <details>
+        <summary>SYSMMU 重复映射：每次点屏都重跑一遍 identity map</summary>
+        <div class="body">
+          <p>显示驱动为了让 bootloader 留下的 framebuffer 继续可读，
+          会在 <code>atomic_enable()</code> 里做一次 identity 映射（IOVA == PA）。</p>
+          <p>问题是 <code>exynos_iommu_map_identity()</code> <strong>没有幂等判断</strong> ——
+          无脑对同一段固定地址调 <code>iommu_map()</code>。
+          而 IOMMU domain 的寿命比显示的 disable 长，所以第二次点屏就撞
+          <code>-EADDRINUSE</code> 加一条 WARNING。</p>
+          <p>修法：逐 1 MiB section 先读 L1 项 —— 已 identity 就跳过，被占就
+          <code>-EBUSY</code> 且绝不覆盖，真空洞才映射。页表是唯一真相，不存影子状态。</p>
+        </div>
+      </details>
+
+      <details>
+        <summary>指纹采集会触发 PCIe ASPM L1 死锁</summary>
+        <div class="body">
+          <p>指纹的 <code>mc_fastcall</code> 会话通过 <code>kthread_create_worker_on_cpu</code>
+          硬绑在 <strong>CPU 0</strong> 上（Secure World 的要求）。
+          它在 CPU 0 上长时间占着，会让同核上的 PCIe 事务拖成长延迟，
+          进而踩到 Exynos 7420 PCIe1 的 ASPM L1 exit 死锁。</p>
+          <p>绕法：关掉端点的 ASPM/clkpm，锁死 <code>power/control=on</code>，
+          再把 brcmf 的 <strong>真实 MSI 中断</strong>（不是 GIC 父中断）迁到 CPU 2，
+          与 Secure World 隔离。</p>
+        </div>
+      </details>
+
+    </div>
+  </div>
+</section>
+
+<section id="numbers">
+  <div class="wrap">
+    <h2>规模</h2>
+    <div class="stats">
+      <div class="stat"><span class="n">86</span><div class="l">内核补丁</div></div>
+      <div class="stat"><span class="n">69</span><div class="l">技术文档</div></div>
+      <div class="stat"><span class="n">40</span><div class="l">提交</div></div>
+      <div class="stat"><span class="n">2</span><div class="l">摄像头</div></div>
+      <div class="stat"><span class="n">4h41m</span><div class="l">基带拷机</div></div>
+      <div class="stat"><span class="n">0</span><div class="l">WiFi 超时</div></div>
+    </div>
+  </div>
+</section>
+
+<section id="build">
+  <div class="wrap">
+    <h2>构建与部署</h2>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>步骤</th><th>做什么</th><th>关键点</th></tr></thead>
+        <tbody>
+          <tr>
+            <td><code>1</code></td>
+            <td>取 7.4-rc5 源码 + 打全部补丁</td>
+            <td>源码树不进仓库（体积）；改动全部以 <code>patches/</code> 管理</td>
+          </tr>
+          <tr>
+            <td><code>2</code></td>
+            <td>交叉编译 arm64 内核</td>
+            <td><code>aarch64-linux-gnu-gcc</code>，out-of-tree 构建到 <code>*-build/</code></td>
+          </tr>
+          <tr>
+            <td><code>3</code></td>
+            <td>打包 boot image</td>
+            <td>Image 有两个尺寸上限：槽位 22,790,144 / uniLoader 拷贝上限 22,786,056</td>
+          </tr>
+          <tr>
+            <td><code>4</code></td>
+            <td>刷 BOOT 分区</td>
+            <td>改 cmdline 走 <code>tools/g9209-cmdline-edit.sh</code>（备份 + 回读校验 + 自动回滚）</td>
+          </tr>
+          <tr>
+            <td><code>5</code></td>
+            <td>配 rootfs</td>
+            <td><code>rootfs/setup-rootfs.sh</code> 一键；桌面主题见 <code>rootfs/sad-linux/</code></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="caption" style="text-align:left; margin-top:18px">
+      启动链：S-Boot → uniLoader（裸机，USB CDC <code>1209:316d</code>，5 秒窗口）→ kernel @ <code>0x90000000</code>
+    </p>
+  </div>
+</section>
+
+<section id="docs">
+  <div class="wrap">
+    <h2>去找细节</h2>
+    <div class="links">
+      <a class="link" href="https://github.com/yaxiaiyuting/sad-linux">
+        <div class="t">GitHub 仓库</div>
+        <div class="d">86 个补丁、69 篇文档、完整提交历史</div>
+      </a>
+      <a class="link" href="https://github.com/yaxiaiyuting/sad-linux/releases/tag/v1.0">
+        <div class="t">v1.0 Release</div>
+        <div class="d">全部驱动打通的判定标准与证据清单</div>
+      </a>
+      <a class="link" href="https://github.com/yaxiaiyuting/sad-linux/blob/master/README.md">
+        <div class="t">README</div>
+        <div class="d">现状、驱动表、构建刷机、已知问题</div>
+      </a>
+      <a class="link" href="https://github.com/yaxiaiyuting/sad-linux/tree/master/docs">
+        <div class="t">docs/ 目录</div>
+        <div class="d">基带研究结论书、摄像头拆解、CMU_FSYS1 事故、WiFi 诊断…</div>
+      </a>
+      <a class="link" href="https://github.com/yaxiaiyuting/sad-linux/tree/master/patches">
+        <div class="t">patches/ 目录</div>
+        <div class="d">按子系统分类的内核补丁，可直接 git apply</div>
+      </a>
+      <a class="link" href="https://github.com/yaxiaiyuting/sad-linux/tree/master/rootfs/sad-linux">
+        <div class="t">SAD Linux 主题</div>
+        <div class="d">fastfetch 双配置、字段取值器、安装脚本</div>
+      </a>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <p><span class="sad">SAD</span> = Samsung Actually Disaster · <span class="sad">SAD</span> Ain't Dead</p>
+  <p>Samsung Support: /dev/null · Motivation: Pure spite</p>
+</footer>
+
+</body>
+</html>
