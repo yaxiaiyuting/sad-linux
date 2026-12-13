@@ -10,7 +10,7 @@
 > **版本**：`1.0`（2026-12-13）
 
 <p align="center">
-  <img src="docs/images/sad-linux-fastfetch.png"
+  <img src="website/images/sad-linux-fastfetch.png"
        alt="SAD Linux 1.0 on Samsung Galaxy S6 — fastfetch 开机横幅：17×29 死鱼眼企鹅 + 设备信息"
        width="820">
 </p>

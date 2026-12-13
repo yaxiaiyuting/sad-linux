@@ -1,0 +1,17 @@
+{
+  "name": "sad-linux-website",
+  "version": "1.0.0",
+  "private": true,
+  "description": "SAD Linux 项目官网 —— 单文件静态站，零运行时依赖",
+  "homepage": "https://yaxiaiyuting.github.io/sad-linux/",
+  "license": "MIT",
+  "scripts": {
+    "dev": "python3 -m http.server 8080 --bind 127.0.0.1",
+    "start": "python3 -m http.server 8080 --bind 127.0.0.1",
+    "preview": "python3 -m http.server 8080 --bind 127.0.0.1",
+    "check": "python3 tools/check-html.py index.html"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

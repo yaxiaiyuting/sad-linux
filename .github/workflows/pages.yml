@@ -1,0 +1,68 @@
+name: Deploy website
+
+# 部署策略
+# ---------
+# GitHub Pages 的「Deploy from branch」只能选仓库根目录或 /docs。
+# 官网独立放在 website/ 之后就不适用了，所以改用 Actions 部署（支持任意目录）。
+#
+# 触发：
+#   · website/ 下有改动推送到 master
+#   · workflow 本身改动
+#   · 手动 workflow_dispatch
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'website/**'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+# Pages 部署需要的权限
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# 同一时间只跑一个部署；不取消正在进行的（避免把已完成的部署打断）
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: 校验并打包
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出
+        uses: actions/checkout@v4
+
+      - name: 校验 HTML（结构 + 本地资源引用）
+        run: |
+          python3 website/tools/check-html.py website/index.html | tee /tmp/check.txt
+          # 检查失败就中断部署，避免把坏页面发上线
+          grep -q "✅ 通过" /tmp/check.txt
+
+      - name: 确认没有超大文件
+        run: |
+          find website -type f -size +5M -print | tee /tmp/big.txt
+          test ! -s /tmp/big.txt
+
+      - name: 配置 Pages
+        uses: actions/configure-pages@v5
+
+      - name: 上传 website/ 作为 Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: website
+
+  deploy:
+    name: 发布到 GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: 部署
+        id: deployment
+        uses: actions/deploy-pages@v4
