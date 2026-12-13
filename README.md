@@ -9,6 +9,17 @@
 > **桌面**：GNOME 48 / Wayland（Mesa 25 panfrost）　**语音**：PipeWire + ALSA UCM2
 > **版本**：`1.0`（2026-12-13）
 
+<p align="center">
+  <img src="docs/images/sad-linux-fastfetch.png"
+       alt="SAD Linux 1.0 on Samsung Galaxy S6 — fastfetch 开机横幅：17×29 死鱼眼企鹅 + 设备信息"
+       width="820">
+</p>
+
+<p align="center">
+  <sub>真机截图 · 开终端自动显示 · <code>sad-fetch</code> 看全版 22 字段 ·
+  见 <a href="rootfs/sad-linux/"><code>rootfs/sad-linux/</code></a></sub>
+</p>
+
 ---
 
 ## 🎯 一句话现状
