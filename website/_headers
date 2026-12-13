@@ -1,0 +1,18 @@
+# Cloudflare Pages 的响应头规则
+# 语法：路径模式 + 缩进的头；/* 匹配全部
+# https://developers.cloudflare.com/pages/configuration/headers/
+
+/*
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: DENY
+  Referrer-Policy: strict-origin-when-cross-origin
+  Permissions-Policy: geolocation=(), microphone=(), camera=(), interest-cohort=()
+  Cross-Origin-Opener-Policy: same-origin
+
+# HTML 不缓存，改了立刻生效
+/*.html
+  Cache-Control: public, max-age=0, must-revalidate
+
+# 图片长期缓存（文件名带内容特征才敢 immutable，这里用一年 + 允许重新验证）
+/images/*
+  Cache-Control: public, max-age=31536000

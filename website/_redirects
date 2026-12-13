@@ -1,0 +1,11 @@
+# Cloudflare Pages 重定向规则
+# 语法：源 目标 [状态码]
+# https://developers.cloudflare.com/pages/configuration/redirects/
+
+# 老地址（曾在 docs/ 下）→ 新站点根
+/docs/index.html    /    301
+/docs/index         /    301
+
+# 常见拼写
+/site               /    302
+/home               /    302

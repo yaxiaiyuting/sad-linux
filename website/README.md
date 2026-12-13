@@ -42,18 +42,67 @@ npm run check        # 等价于 python3 tools/check-html.py index.html
 
 ## 部署
 
+现在有**两个托管**，内容同源：
+
+| 托管 | 地址 | 部署方式 |
+|---|---|---|
+| **Cloudflare Pages**（主） | <https://sad-linux.pages.dev> | `wrangler pages deploy` 或 CF 后台连 GitHub |
+| GitHub Pages（备份） | <https://yaxiaiyuting.github.io/sad-linux/> | `.github/workflows/pages.yml` 自动 |
+
+### Cloudflare Pages（主）
+
+```bash
+cd website
+wrangler pages deploy . --project-name=sad-linux --branch=master
+```
+
+产物地址：`https://<hash>.sad-linux.pages.dev`（预览）+ `https://sad-linux.pages.dev`（生产）。
+
+配置文件：
+
+- `_headers` —— 安全响应头 + 缓存策略
+  ```
+  /*                 X-Frame-Options: DENY / nosniff / Referrer-Policy / Permissions-Policy
+  /*.html            Cache-Control: max-age=0, must-revalidate
+  /images/*          Cache-Control: max-age=31536000
+  ```
+- `_redirects` —— `/docs/index.html` → `/`（301），兼容老链接
+
+两者都已实测生效（`cf-ray` 显示东京节点）。
+
+### GitHub Pages（备份）
+
 `.github/workflows/pages.yml` 在 `website/**` 有改动时自动部署：
 
 ```
 push 到 master（website/ 有变更）
-  → 校验 HTML
+  → python3 website/tools/check-html.py（失败就中断）
   → 检查有没有 >5MB 的文件
-  → 上传 website/ 作为 Pages artifact
-  → 发布到 https://yaxiaiyuting.github.io/sad-linux/
+  → 上传 website/ 作为 Pages artifact → deploy-pages
 ```
 
 **为什么用 Actions 而不是「Deploy from branch」**：Pages 的分支模式只支持仓库根目录
 或 `/docs`。官网独立成 `website/` 之后只能用 Actions 部署。
+
+## 绑定自定义域名
+
+前提：域名已经在 Cloudflare 上（NS 已迁过来）。
+
+1. CF 后台 → **Workers & Pages** → `sad-linux` → **Custom domains** → *Set up a custom domain*
+2. 填域名，比如 `sad.example.com` 或 `example.com`（裸域也行）
+3. CF 会自动：
+   - 在 DNS 里建 CNAME 指向 `sad-linux.pages.dev`
+   - 签发边缘证书（universal SSL）
+4. 建议在 CF → SSL/TLS 把加密模式设为 **Full (strict)**，并开启 *Always Use HTTPS*
+
+DNS 记录形式（如果手动建）：
+
+```
+类型    名称              内容                    代理
+CNAME   sad               sad-linux.pages.dev     已代理（橙云）
+```
+
+裸域也一样用 CNAME（CF 支持 CNAME flattening，不需要 A 记录）。
 
 ## 改内容时的注意事项
 
