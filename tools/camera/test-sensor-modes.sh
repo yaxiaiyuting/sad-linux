@@ -14,3 +14,8 @@ done
 "${HOSTCC:-cc}" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-parameter \
     -I"$work" "$root/test-sensor-modes.c" -o "$work/test-modes"
 "$work/test-modes"
+sed -n -E '/^#define S5K4E6_(EXPOSURE_(DEFAULT|MARGIN)|REG_(GROUP_HOLD|VTS|EXPOSURE|GAIN)(_ALT)?)[[:space:]]/p
+    /^static int s5k4e6_(write_pair|set_ctrl)\(/,/^}$/p' "$1" > "$work/front-controls.h"
+"${HOSTCC:-cc}" -std=gnu11 -O2 -Wall -Wextra -Werror \
+    -I"$work" "$root/test-front-controls.c" -o "$work/test-front"
+"$work/test-front"

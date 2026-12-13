@@ -1,12 +1,12 @@
 [Unit]
-Description=SM-G9209 Wi-Fi PCIe transition trace
+Description=SM-G9209 Wi-Fi PCIe sideband trace without configuration reads
 After=local-fs.target systemd-modules-load.service
 Before=NetworkManager.service
 ConditionPathExists=/sys/bus/platform/devices/157b0000.pcie
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 -B /usr/local/sbin/g9209-pcie-trace.py --seconds 43200
+ExecStart=/usr/bin/python3 -IB /usr/local/sbin/g9209-pcie-trace.py --seconds 43200 --sideband-only --interval-ms 250 --checkpoint-seconds 300
 UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict

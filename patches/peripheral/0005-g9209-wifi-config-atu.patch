@@ -1,0 +1,45 @@
+diff --git a/drivers/pci/controller/dwc/pci-exynos7420.c b/drivers/pci/controller/dwc/pci-exynos7420.c
+--- a/drivers/pci/controller/dwc/pci-exynos7420.c
++++ b/drivers/pci/controller/dwc/pci-exynos7420.c
+@@ -763,6 +763,9 @@
+ 
+ 	ep->ch_num = 1;
+ 	of_property_read_u32(dev->of_node, "samsung,ch-num", &ep->ch_num);
++	/* A dead Wi-Fi DBI window can read as all ones even in L0. */
++	if (ep->ch_num == 1 && of_machine_is_compatible("samsung,zeroflte"))
++		dw_pcie_cap_set(pci, CHECK_CFG_ATU);
+ 	ep->deferred_poweron = of_property_read_bool(dev->of_node,
+ 						     "samsung,deferred-poweron");
+ 	if (ep->deferred_poweron && !modem_pcie_enable) {
+diff --git a/drivers/pci/controller/dwc/pcie-designware.c b/drivers/pci/controller/dwc/pcie-designware.c
+--- a/drivers/pci/controller/dwc/pcie-designware.c
++++ b/drivers/pci/controller/dwc/pcie-designware.c
+@@ -587,6 +587,17 @@
+ 	 */
+ 	for (retries = 0; retries < LINK_WAIT_MAX_IATU_RETRIES; retries++) {
+ 		val = dw_pcie_readl_atu_ob(pci, atu->index, ATU_REGION_CTRL2);
++		/*
++		 * An inaccessible DBI can return all ones, including
++		 * ATU_ENABLE. Do not issue the downstream config access
++		 * through a translation that could not be verified.
++		 */
++		if (unlikely(val == U32_MAX) && dw_pcie_cap_is(pci, CHECK_CFG_ATU) &&
++		    (atu->type == PCIE_TLP_TYPE_CFG0_RDWR ||
++		     atu->type == PCIE_TLP_TYPE_CFG1_RDWR)) {
++			dev_err_once(pci->dev, "Config iATU control read all ones, skipping access\n");
++			return -EIO;
++		}
+ 		if (val & ATU_ENABLE)
+ 			return 0;
+ 
+diff --git a/drivers/pci/controller/dwc/pcie-designware.h b/drivers/pci/controller/dwc/pcie-designware.h
+--- a/drivers/pci/controller/dwc/pcie-designware.h
++++ b/drivers/pci/controller/dwc/pcie-designware.h
+@@ -59,6 +59,7 @@
+ #define DW_PCIE_CAP_REQ_RES		0
+ #define DW_PCIE_CAP_IATU_UNROLL		1
+ #define DW_PCIE_CAP_CDM_CHECK		2
++#define DW_PCIE_CAP_CHECK_CFG_ATU	3
+ 
+ #define dw_pcie_cap_is(_pci, _cap) \
+ 	test_bit(DW_PCIE_CAP_ ## _cap, &(_pci)->caps)

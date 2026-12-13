@@ -12,6 +12,8 @@ typedef uint64_t dma_addr_t;
 #define U32_MAX UINT32_MAX
 #define IS_ALIGNED(v, a) (!((v) & ((a) - 1)))
 #define WRITE_ONCE(var, value) ((var) = (value))
+#define msecs_to_jiffies(ms) (ms)
+#define complete(ptr) (*(ptr) = true)
 #define disable_irq(irq) (irq_disabled = true)
 #define cam_phy_restore(c) (assert((c)->rear))
 #define device_iommu_mapped(dev) ((dev)->mapped)
@@ -67,6 +69,7 @@ struct exynos7420_cam {
 	uint64_t delivered, discarded, bad_frames;
 	int active_slot;
 	bool rear, lost_sync, frame_error, queue;
+	bool first_start;
 };
 
 enum bank { TOP, CAM, PMU, PHY, FLITE, CSI, MMU, BANKS };
@@ -77,8 +80,22 @@ static bool rear_dma, cam0_in_use, streaming, prepared, stuck_reset, reject_sens
 static u32 packets;
 static int stop_error;
 static bool irq_disabled;
+static bool wait_called, delayed_start;
 static enum vb2_buffer_state result;
 static struct exynos7420_cam cam;
+
+static unsigned long wait_for_completion_timeout(bool *flag, unsigned long ms)
+{
+	assert(ms == 120 && streaming && cam.rear && !irq_disabled);
+	assert(REG(FLITE, FLITE_CAPTURE) == FLITE_CAPTURE_ENABLE);
+	wait_called = true;
+	if (delayed_start) {
+		assert(!*flag);
+		complete(flag);
+		REG(FLITE, FLITE_STATUS2) = FLITE_LAST_CAPTURE;
+	}
+	return *flag;
+}
 
 #ifdef TOP0_CC_PLL_PARENT
 static unsigned long rates[2];
@@ -206,6 +223,7 @@ static void setup(void)
 
 	dev = (struct device){};
 	irq_disabled = false;
+	wait_called = delayed_start = false;
 
 	memset(regs, 0, sizeof(regs));
 	reads = writes = done = 0;
@@ -242,7 +260,11 @@ static void setup(void)
 	REG(CAM, CAM0_PCLK00) = 0x17001f;
 	REG(CAM, CAM0_PCLK01) = 0xc1f30001;
 	REG(CAM, CAM0_SCLK) = 0x1f1;
+	#ifdef CSIS0_V34_VERSION
+	REG(CSI, CSIS_VERSION) = 0x9000000d;
+#else
 	REG(CSI, CSIS_VERSION) = 0x9000100d;
+#endif
 	REG(CSI, CSIS_INTMSK) = 0xa55a;
 	REG(CSI, CSIS_DPHYCTRL) = 0x4000;
 	REG(MMU, 0) = 3;
@@ -279,6 +301,17 @@ static void check_stages(void)
 	setup();
 	for (int i = 0; i <= 4; ++i)
 		diagnostic(i, 0);
+#ifdef CSIS0_V34_VERSION
+	REG(CSI, CSIS_VERSION) = 0x9000100d;
+	diagnostic(2, -ENODEV);
+	cam.rear = false;
+	assert(cam_csi_start(&cam) == 0);
+	cam_csi_stop(&cam);
+	REG(CSI, CSIS_VERSION) = 0x9000000d;
+	writes = 0;
+	assert(cam_csi_start(&cam) == -ENODEV && !writes);
+	setup();
+#endif
 	diagnostic(5, -EINVAL);
 	rear_dma = true;
 	diagnostic(1, -EINVAL);
@@ -461,28 +494,32 @@ static void check_dma_safety(void)
 	assert(cam_rear_dma_span(0x48000000, bytes - 2) == -EINVAL);
 	/* Lost LAST_CAPTURE, reset timeout, MMU restore failure, sensor stop
 	 * failure, combined failure, and rollback before sensor stream-on. */
-	for (int fault = 0; fault <= 6; ++fault) {
+	for (int fault = 0; fault <= 7; ++fault) {
 		setup();
 		prepared = true;
 		streaming = fault != 6;
+		delayed_start = fault == 7;
+		cam.first_start = !delayed_start && fault != 1;
 		cam.mmu_ctrl = 3;
 		REG(MMU, 0) = 0;
 		REG(MMU, CAM0_MMU_STATUS) = fault == 3 ? 0 : 1;
 		stuck_reset = fault == 2;
 		REG(FLITE, FLITE_CAPTURE) = FLITE_CAPTURE_ENABLE;
-		REG(FLITE, FLITE_STATUS2) = fault == 1 || fault == 5 ? 0 : FLITE_LAST_CAPTURE;
+		REG(FLITE, FLITE_STATUS2) = fault == 1 || fault == 5 || delayed_start ?
+			0 : FLITE_LAST_CAPTURE;
 		REG(FLITE, FLITE_DMA_SEQ) = 3;
 		REG(CSI, CSIS_CTRL) = CSIS_ENABLE;
 		stop_error = fault == 4 || fault == 5 ? -EIO : 0;
 		cam_hw_stop(&cam, streaming);
+		assert(wait_called == (fault != 6));
 		assert(irq_disabled && !prepared && !streaming);
 		assert(!REG(FLITE, FLITE_CAPTURE) && !REG(FLITE, FLITE_DMA_SEQ));
 		assert(!REG(CSI, CSIS_CTRL) && REG(MMU, 0) == 3);
 		assert(!(writes & (BIT(PHY) | BIT(PMU) | BIT(TOP))));
-		int expected = !fault || fault == 6 ? 0 : fault == 4 ? -EIO : -ETIMEDOUT;
+		int expected = !fault || fault >= 6 ? 0 : fault == 4 ? -EIO : -ETIMEDOUT;
 		assert(cam.last_stop_status == expected);
 	}
-	puts("Receiver simulation: translated DMA rejection, 32-bit bounds and seven stop paths passed");
+	puts("Receiver simulation: DMA bounds and eight stop paths including early cancel passed");
 }
 
 int main(void)

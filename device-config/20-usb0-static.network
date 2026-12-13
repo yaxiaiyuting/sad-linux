@@ -1,0 +1,13 @@
+[Match]
+Name=usb0
+
+[Network]
+Address=192.168.42.2/24
+DNS=223.5.5.5
+DNS=114.114.114.114
+
+# Local SSH on the USB subnet stays directly connected. Prefer the Wi-Fi
+# default (600) to the optional host uplink, before the mobile route (800).
+[Route]
+Gateway=192.168.42.1
+Metric=700

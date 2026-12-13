@@ -1,0 +1,32 @@
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -8,6 +8,7 @@
+ #include <linux/kernel.h>
+ #include <linux/etherdevice.h>
+ #include <linux/module.h>
++#include <linux/of.h>
+ #include <linux/unaligned.h>
+ #include <linux/vmalloc.h>
+ #include <net/cfg80211.h>
+@@ -6821,6 +6822,20 @@
+ 			    memcmp(profile->bssid, e->addr, ETH_ALEN))
+ 				return err;
+ 
++			/* LINK loses its firmware reason when reported to cfg80211.
++			 * Log only accepted station losses, without addresses or IEs.
++			 */
++			if (!ifp->ifidx &&
++			    ifp->vif->wdev.iftype == NL80211_IFTYPE_STATION &&
++			    test_bit(BRCMF_VIF_STATUS_CONNECTED,
++				     &ifp->vif->sme_state) &&
++			    ifp->drvr->bus_if->chip == BRCM_CC_4358_CHIP_ID &&
++			    of_machine_is_compatible("samsung,zeroflte"))
++				dev_info_ratelimited(&ndev->dev,
++						     "Wi-Fi station down: event=%u status=%u reason=%u flags=%#x\n",
++						     e->event_code, e->status,
++						     e->reason, e->flags);
++
+ 			brcmf_bss_connect_done(cfg, ndev, e, false);
+ 			brcmf_link_down(ifp->vif,
+ 					brcmf_map_fw_linkdown_reason(e),

@@ -1,0 +1,138 @@
+--- a/src/ipa/simple/algorithms/agc.h
++++ b/src/ipa/simple/algorithms/agc.h
+@@ -6,6 +6,8 @@
+  */
+ 
+ #pragma once
++
++#include <array>
+ 
+ #include "algorithm.h"
+ 
+@@ -32,6 +34,19 @@
+ 	void updateExposure(IPAContext &context, IPAFrameContext &frameContext, double exposureMSV);
+ 	void meterRaw10(IPAContext &context, IPAFrameContext &frameContext,
+ 			const SwIspStats &stats);
++	double stabilize(double measured, double correction, double min, double max,
++			 const IPAFrameContext &frame);
++	struct ExposureHistory {
++		std::array<double, 3> goals{};
++		unsigned int head = 0;
++		unsigned int count = 0;
++		double command = 0;
++		double ev = 0;
++		int32_t mode = 0;
++		int32_t period = 0;
++	};
++	ExposureHistory history_;
++	bool stabilizeExposure_ = false;
+ 	double linearTarget_ = 0;
+ 	double lineUs_ = 0;
+ 	ExposureSettings exposure_;
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -46,6 +46,7 @@
+ int Agc::init(IPAContext &context, const YamlObject &tuningData)
+ {
+ 	linearTarget_ = tuningData["linearTarget"].get<double>(0.0);
++	stabilizeExposure_ = tuningData["stabilizeExposure"].get<bool>(false);
+ 	if (linearTarget_) {
+ 		if (!std::isfinite(linearTarget_) || linearTarget_ < 0.01 || linearTarget_ > 0.5)
+ 			return -EINVAL;
+@@ -71,6 +72,7 @@
+ 	if (linearTarget_ && (!std::isfinite(lineUs_) || lineUs_ < 1 || lineUs_ >= 100))
+ 		return -EINVAL;
+ 	exposure_ = {};
++	history_ = {};
+ 	enabled_ = true;
+ 	exposureValue_ = 0;
+ 	locked_.reset();
+@@ -110,12 +112,58 @@
+ 	frameContext.exposureValue = exposureValue_;
+ }
+ 
++/*
++ * The statistics and their recorded controls describe an earlier frame.
++ * Using that frame's exposure as the next controller state creates several
++ * independent feedback loops. Estimate the desired exposure from each
++ * measurement, then steer ONE continuous command across all in-flight frames.
++ * Keep the command in stops, before rounding shutter periods and gain codes.
++ */
++double Agc::stabilize(double measured, double correction, double min, double max,
++		      const IPAFrameContext &frame)
++{
++	auto &h = history_;
++	const auto &settings = frame.exposure;
++	if (h.ev != frame.exposureValue || h.mode != settings.flickerMode ||
++	    h.period != settings.periodUs)
++		h = {};
++
++	const double current = std::log2(measured);
++	const double goal = current + std::log2(correction);
++	h.goals[h.head] = goal;
++	h.head = (h.head + 1) % h.goals.size();
++	if (h.count < h.goals.size())
++		++h.count;
++
++	if (h.count == 1) {
++		h.ev = frame.exposureValue;
++		h.mode = settings.flickerMode;
++		h.period = settings.periodUs;
++		h.command = (current + goal) / 2;
++	} else {
++		const double mean = std::accumulate(h.goals.begin(), h.goals.end(), 0.0) / h.count;
++		const double error = mean - h.command;
++		/* Hold the last command on noise. React faster to a scene change. */
++		if (std::abs(error) > 0.05) {
++			const double limit = std::abs(error) > 1.0 ? 0.32 : 0.16;
++			h.command += std::clamp(0.28 * error, -limit, limit);
++		}
++	}
++
++	h.command = std::clamp(h.command, std::log2(min), std::log2(max));
++	return std::exp2(h.command);
++}
++
+ void Agc::meterRaw10(IPAContext &context, IPAFrameContext &frameContext,
+ 		     const SwIspStats &stats)
+ {
+ 	auto &sensor = frameContext.sensor;
+ 	const auto &settings = frameContext.exposure;
+ 	const auto &limits = context.configuration.agc;
++	const bool stable = stabilizeExposure_ && frameContext.aeEnabled &&
++			    !settings.manualLines && !settings.manualGain;
++	if (!stable)
++		history_ = {};
+ 	if (!frameContext.aeEnabled) {
+ 		if (!locked_)
+ 			locked_ = { sensor.exposure, sensor.gain };
+@@ -159,14 +207,17 @@
+ 
+ 	/* Bound the slew and leave a dead band for noise and exposure line rounding. */
+ 	bool flicker = settings.flickerMode == controls::FlickerManual && settings.periodUs;
+-	if (std::abs(factor - 1.0) <= 0.045) {
++	if (!stable && std::abs(factor - 1.0) <= 0.045) {
+ 		if (!flicker && !settings.manualLines && !settings.manualGain)
+ 			return;
+ 		factor = 1;
+ 	}
+-	double total = sensor.exposure * sensor.gain * std::sqrt(std::clamp(factor, 0.25, 4.0));
+-	total = std::clamp(total, limits.exposureMin * limits.againMin,
+-			   limits.exposureMax * limits.againMax);
++	const double min = limits.exposureMin * limits.againMin;
++	const double max = limits.exposureMax * limits.againMax;
++	const double measured = std::clamp(sensor.exposure * sensor.gain, min, max);
++	const double correction = std::clamp(factor, 0.25, 4.0);
++	const double total = stable ? stabilize(measured, correction, min, max, frameContext)
++				    : std::clamp(sensor.exposure * sensor.gain * std::sqrt(correction), min, max);
+ 
+ 	/* Prefer integration time to analogue gain. Preserve explicitly fixed
+ 	 * settings, including when reducing flicker would conflict with them.
+--- a/src/ipa/simple/data/s5k4e6.yaml
++++ b/src/ipa/simple/data/s5k4e6.yaml
+@@ -13,4 +13,5 @@
+   - Agc:
+       # Linear middle grey before the sRGB transfer function.
+       linearTarget: 0.18
++      stabilizeExposure: true
+ ...

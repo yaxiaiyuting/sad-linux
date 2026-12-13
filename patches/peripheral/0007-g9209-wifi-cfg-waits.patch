@@ -1,0 +1,189 @@
+diff --git a/drivers/pci/controller/dwc/pcie-designware.h b/drivers/pci/controller/dwc/pcie-designware.h
+--- a/drivers/pci/controller/dwc/pcie-designware.h
++++ b/drivers/pci/controller/dwc/pcie-designware.h
+@@ -11,6 +11,7 @@
+ #ifndef _PCIE_DESIGNWARE_H
+ #define _PCIE_DESIGNWARE_H
+ 
++#include <linux/atomic.h>
+ #include <linux/bitfield.h>
+ #include <linux/bitops.h>
+ #include <linux/clk.h>
+@@ -526,7 +527,17 @@
+ 	size_t			msi_map_size;
+ };
+ 
++/* Host-side interval, measured around the normal child config read. */
++struct dw_pcie_cfg_id {
++	u64 start;
++	u64 end;
++	u32 waits;
++	u32 value;
++	int status;
++};
++
+ struct dw_pcie_ops {
++	void	(*cfg_id)(struct dw_pcie *pci, const struct dw_pcie_cfg_id *id);
+ 	u64	(*cpu_addr_fixup)(struct dw_pcie *pcie, u64 cpu_addr);
+ 	u32	(*read_dbi)(struct dw_pcie *pcie, void __iomem *base, u32 reg,
+ 			    size_t size);
+@@ -565,6 +576,7 @@
+ 	u32			version;
+ 	u32			type;
+ 	unsigned long		caps;
++	atomic_t		cfg0_waits;
+ 	int			num_lanes;
+ 	int			max_link_speed;
+ 	u8			n_fts[2];
+diff --git a/drivers/pci/controller/dwc/pcie-designware.c b/drivers/pci/controller/dwc/pcie-designware.c
+--- a/drivers/pci/controller/dwc/pcie-designware.c
++++ b/drivers/pci/controller/dwc/pcie-designware.c
+@@ -602,6 +602,10 @@
+ 			return 0;
+ 
+ 		mdelay(LINK_WAIT_IATU);
++		/* Count completed waits, including the final one on timeout. */
++		if (dw_pcie_cap_is(pci, CHECK_CFG_ATU) &&
++		    atu->type == PCIE_TLP_TYPE_CFG0_RDWR)
++			atomic_inc(&pci->cfg0_waits);
+ 	}
+ 
+ 	dev_err(pci->dev, "Outbound iATU is not being enabled\n");
+diff --git a/drivers/pci/controller/dwc/pcie-designware-host.c b/drivers/pci/controller/dwc/pcie-designware-host.c
+--- a/drivers/pci/controller/dwc/pcie-designware-host.c
++++ b/drivers/pci/controller/dwc/pcie-designware-host.c
+@@ -13,6 +13,7 @@
+ #include <linux/irqchip/chained_irq.h>
+ #include <linux/irqchip/irq-msi-lib.h>
+ #include <linux/irqdomain.h>
++#include <linux/ktime.h>
+ #include <linux/msi.h>
+ #include <linux/of_address.h>
+ #include <linux/of_pci.h>
+@@ -767,6 +768,32 @@
+ 	return pp->va_cfg0_base + where;
+ }
+ 
++/*
++ * Retain the generic read, including its original map_bus and error paths.
++ * Count CFG0 waits on this host over the observation interval. A concurrent
++ * operation, if present, can contribute to that count.
++ */
++static int dw_pcie_read_cfg_id(struct dw_pcie *pci, struct pci_bus *bus,
++			       unsigned int devfn, int where, int size, u32 *val)
++{
++	struct dw_pcie_cfg_id id;
++	u32 before;
++
++	if (where != PCI_VENDOR_ID || size != 4 || devfn || bus->number != 1 ||
++	    !dw_pcie_cap_is(pci, CHECK_CFG_ATU) || !pci->ops || !pci->ops->cfg_id)
++		return pci_generic_config_read(bus, devfn, where, size, val);
++
++	id.start = ktime_get_ns();
++	before = atomic_read(&pci->cfg0_waits);
++	id.status = pci_generic_config_read(bus, devfn, where, size, val);
++	id.waits = (u32)atomic_read(&pci->cfg0_waits) - before;
++	id.end = ktime_get_ns();
++	/* A failed mapping can leave *val uninitialised. */
++	id.value = id.status == PCIBIOS_SUCCESSFUL ? *val : U32_MAX;
++	pci->ops->cfg_id(pci, &id);
++	return id.status;
++}
++
+ static int dw_pcie_rd_other_conf(struct pci_bus *bus, unsigned int devfn,
+ 				 int where, int size, u32 *val)
+ {
+@@ -775,7 +802,7 @@
+ 	struct dw_pcie_ob_atu_cfg atu = { 0 };
+ 	int ret;
+ 
+-	ret = pci_generic_config_read(bus, devfn, where, size, val);
++	ret = dw_pcie_read_cfg_id(pci, bus, devfn, where, size, val);
+ 	if (ret != PCIBIOS_SUCCESSFUL)
+ 		return ret;
+ 
+diff --git a/drivers/pci/controller/dwc/pci-exynos7420.c b/drivers/pci/controller/dwc/pci-exynos7420.c
+--- a/drivers/pci/controller/dwc/pci-exynos7420.c
++++ b/drivers/pci/controller/dwc/pci-exynos7420.c
+@@ -168,6 +168,9 @@
+ };
+ 
+ struct exynos7420_dbi_history {
++	struct dw_pcie_cfg_id prev_id;
++	struct dw_pcie_cfg_id wait_id;
++	struct dw_pcie_cfg_id bad_id;
+ 	struct exynos7420_dbi_edge id;
+ 	struct exynos7420_dbi_edge atu;
+ 	struct exynos7420_dbi_edge msi;
+@@ -323,7 +326,55 @@
+ }
+ static DEVICE_ATTR_ADMIN_RO(wifi_dbi_history);
+ 
++static void exynos7420_cfg_id(struct dw_pcie *pci, const struct dw_pcie_cfg_id *id)
++{
++	struct exynos7420_pcie *ep = to_exynos7420_pcie(pci);
++	struct exynos7420_dbi_history *h = &ep->history;
++	unsigned long flags;
++
++	raw_spin_lock_irqsave(&ep->dbi_lock, flags);
++	if (h->enabled && !h->bad_id.start) {
++		if (id->waits)
++			h->wait_id = *id;
++		if (id->status || id->value == U32_MAX)
++			h->bad_id = *id;
++		else
++			h->prev_id = *id;
++	}
++	raw_spin_unlock_irqrestore(&ep->dbi_lock, flags);
++}
++
++static int exynos7420_cfg_emit(char *buf, int at, const char *name,
++			       const struct dw_pcie_cfg_id *id)
++{
++	return sysfs_emit_at(buf, at, "%s %llu %llu %u %d %08x\n", name,
++			     id->start, id->end, id->waits, id->status, id->value);
++}
++
++static ssize_t wifi_cfg_history_show(struct device *dev,
++				     struct device_attribute *attr, char *buf)
++{
++	struct exynos7420_pcie *ep = dev_get_drvdata(dev);
++	struct dw_pcie_cfg_id prev, wait, bad;
++	unsigned long flags;
++	int at;
++
++	raw_spin_lock_irqsave(&ep->dbi_lock, flags);
++	prev = ep->history.prev_id;
++	wait = ep->history.wait_id;
++	bad = ep->history.bad_id;
++	raw_spin_unlock_irqrestore(&ep->dbi_lock, flags);
++
++	at = sysfs_emit(buf, "v1 monotonic_ns cfg0_waits status value\n");
++	at += exynos7420_cfg_emit(buf, at, "prev", &prev);
++	at += exynos7420_cfg_emit(buf, at, "wait", &wait);
++	at += exynos7420_cfg_emit(buf, at, "bad", &bad);
++	return at;
++}
++static DEVICE_ATTR_ADMIN_RO(wifi_cfg_history);
++
+ static struct attribute *exynos7420_wifi_attrs[] = {
++	&dev_attr_wifi_cfg_history.attr,
+ 	&dev_attr_wifi_dbi_history.attr,
+ 	NULL,
+ };
+@@ -800,6 +851,7 @@
+ };
+ 
+ static const struct dw_pcie_ops exynos7420_dw_pcie_ops = {
++	.cfg_id = exynos7420_cfg_id,
+ 	.read_dbi = exynos7420_pcie_read_dbi,
+ 	.write_dbi = exynos7420_pcie_write_dbi,
+ 	.link_up = exynos7420_pcie_link_up,
+@@ -890,6 +942,7 @@
+ 	pp = &pci->pp;
+ 	pp->ops = &exynos7420_pcie_host_ops;
+ 	raw_spin_lock_init(&ep->dbi_lock);
++	atomic_set(&pci->cfg0_waits, 0);
+ 
+ 	ep->ch_num = 1;
+ 	of_property_read_u32(dev->of_node, "samsung,ch-num", &ep->ch_num);

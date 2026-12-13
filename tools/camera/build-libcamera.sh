@@ -25,6 +25,14 @@ tar --no-same-owner --strip-components=1 -xaf "$tarball" -C "$src"
 grep -Eq "^[[:space:]]*version[[:space:]]*:[[:space:]]*'0\\.4\\.0'" "$src/meson.build"
 patch --batch --forward --fuzz=0 -d "$src" -p1 \
     < "$repo/patches/camera/libcamera-0.4.0-exynos7420.patch"
+patch --batch --forward --fuzz=0 -d "$src" -p1 \
+    < "$repo/patches/camera/libcamera-0.4.0-g9209-neon.patch"
+patch --batch --forward --fuzz=0 -d "$src" -p1 \
+    < "$repo/patches/camera/libcamera-0.4.0-g9209-rows.patch"
+patch --batch --forward --fuzz=0 -d "$src" -p1 \
+    < "$repo/patches/camera/libcamera-0.4.0-g9209-preview.patch"
+patch --batch --forward --fuzz=0 -d "$src" -p1 \
+    < "$repo/patches/camera/libcamera-0.4.0-g9209-front-ae.patch"
 meson setup "$build" "$src" "${cross[@]}" --buildtype=release \
     --prefix=/opt/g9209-camera --libdir=lib -Dpipelines=simple,uvcvideo -Dipas=simple \
     -Dcam=enabled -Dqcam=disabled -Dlc-compliance=disabled -Dpycamera=disabled \

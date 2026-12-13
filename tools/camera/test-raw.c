@@ -332,7 +332,7 @@ static void emit_flat_fields(void)
 				for (unsigned row = 0; row < 7; ++row) {
 					for (unsigned col = 0; col < 9; ++col) {
 						unsigned x0 = (col * (w - 48) / 8) & ~1U;
-						unsigned y0 = (row * (h - 48) / 6) & ~1U;
+						unsigned y0 = flat_y(row, h);
 						double x = (col - 4.0) / 4, y = (row - 3.0) / 3;
 						for (unsigned j = 0; j < 48; ++j) {
 							for (unsigned k = 0; k < 48; ++k) {

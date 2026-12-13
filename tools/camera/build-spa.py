@@ -60,8 +60,9 @@ def main():
     src = out / "src"
     src.mkdir()
     run("tar", "--no-same-owner", "--strip-components=1", "-xf", args.tarball, "-C", src)
-    patch = HERE.parents[1] / "patches/camera/pipewire-1.4.2-g9209-srgb.patch"
-    run("patch", "--batch", "--fuzz=0", "-d", src, "-p1", "-i", patch)
+    for suffix in ("srgb", "rgb-choices"):
+        patch = HERE.parents[1] / f"patches/camera/pipewire-1.4.2-g9209-{suffix}.patch"
+        run("patch", "--batch", "--forward", "--fuzz=0", "-d", src, "-p1", "-i", patch)
     plugin = src / "spa/plugins/libcamera"
     # No optional config.h feature is needed by these four translation units.
     (out / "config.h").write_text("/* SPA libcamera standalone build */\n")

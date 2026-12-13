@@ -86,13 +86,17 @@ def flat_field(dark, flat, rotated):
         if len(item["flat48"]) != 63:
             raise ValueError("need the complete 9 by 7 grid from the flat option")
     width, height = dark["size"]
+    # Match the even, symmetric outer rows in the on-device RAW sampler.
+    # Reject legacy rear grids that included non-image data at the top.
+    margin = {2664: 2, 5328: 14}[width] if dark["side"] == "rear" else 0
     order = BAYER[dark["format"]]
     red, blue = order.index("R"), order.index("B")
     g1, g2 = (i for i, c in enumerate(order) if c == "G")
     passes = ([], [])
     for i, cells in enumerate(zip(*(item["flat48"] for item in (dark, flat, rotated)))):
         row, col = divmod(i, 9)
-        xy = [col * (width - 48) // 8 & ~1, row * (height - 48) // 6 & ~1]
+        y = row * (height - 48) // 6 & ~1
+        xy = [col * (width - 48) // 8 & ~1, min(height - 48 - margin, max(margin, y))]
         for cell in cells:
             if cell["xy"] != xy:
                 raise ValueError(f"mismatched sensor grid at {xy}")

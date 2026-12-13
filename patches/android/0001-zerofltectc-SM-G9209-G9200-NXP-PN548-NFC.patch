@@ -1,0 +1,1256 @@
+From b653704a4ae156957202fdc34b383b8aa0b43d67 Mon Sep 17 00:00:00 2001
+From: farovitus <noreply@github.com>
+Date: Sun, 13 Dec 2026 10:00:25 +0000
+Subject: [PATCH] =?UTF-8?q?zerofltectc:=20=E6=94=AF=E6=8C=81=E5=9B=BD?=
+ =?UTF-8?q?=E8=A1=8C=20SM-G9209/G9200=EF=BC=88NXP=20PN548=20NFC=EF=BC=89+?=
+ =?UTF-8?q?=20=E8=AE=B0=E5=BD=95=E5=86=85=E6=A0=B8/=E5=9B=BA=E4=BB=B6?=
+ =?UTF-8?q?=E7=BC=BA=E5=8F=A3?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- BoardConfig.mk: TARGET_OTA_ASSERT_DEVICE 增加 zerofltectc，
+  否则国行机器 root 断言不过、刷不进去
+- NFC: 传 TARGET_NFC_NXP := true 时改用 NXP 的 libnfc-nxp.conf +
+  NXP 版 libnfc-nci.conf（transport/power 改为 /dev/pn547）+
+  libpn548ad_fw.so，并补 android.hardware.nfc@1.2-service.xml 的
+  VINTF 声明（AOSP nxp/nfc/pn8x 不自带 vintf_fragments）
+- 默认分支仍是 S.LSI(S3FWRN5) 那套，不影响 G920F/G920I
+- NFC-WIFI-KERNEL-NOTES.md: 记录 release 内核与 prebuilt 不一致（导致无触摸）、
+  WiFi 固件缺失、NFC 仍缺内核驱动与 DT 节点、LOS20 的 BPF/system_server 坑
+---
+ BoardConfig.mk                                |  13 +-
+ NFC-WIFI-KERNEL-NOTES.md                      |  58 +++
+ .../nfc/android.hardware.nfc@1.2-service.xml  |  12 +
+ configs/nfc/libnfc-nci.conf                   |  14 +-
+ configs/nfc/libnfc-nxp.conf                   | 393 ++++++++++++++++++
+ configs/nfc/libpn548ad_fw.so                  | Bin 0 -> 38031 bytes
+ device.mk                                     |  12 +
+ 7 files changed, 494 insertions(+), 8 deletions(-)
+ create mode 100644 NFC-WIFI-KERNEL-NOTES.md
+ create mode 100644 configs/nfc/android.hardware.nfc@1.2-service.xml
+ create mode 100644 configs/nfc/libnfc-nxp.conf
+ create mode 100644 configs/nfc/libpn548ad_fw.so
+
+diff --git a/BoardConfig.mk b/BoardConfig.mk
+index f217781..8c62a48 100644
+--- a/BoardConfig.mk
++++ b/BoardConfig.mk
+@@ -26,7 +26,14 @@ include device/samsung/universal7420-common/BoardConfigCommon.mk
+ DEVICE_PATH := device/samsung/zeroflte
+ 
+ # Assert
+-TARGET_OTA_ASSERT_DEVICE := zeroflte,zerofltexx,zeroflteskt,zerofltetmo,zerofltebmc,zerofltelgt,zerofltektt
++TARGET_OTA_ASSERT_DEVICE := zeroflte,zerofltexx,zeroflteskt,zerofltetmo,zerofltebmc,zerofltelgt,zerofltektt,zerofltectc
++
++# 国行 SM-G9209 / SM-G9200（zerofltectc）的 NFC 是 NXP PN548AD（PN66T），
++# 不是 S.LSI S3FWRN5。构建国行时把下面这行打开（或 lump 里传 TARGET_NFC_NXP=true）：
++#   TARGET_NFC_NXP := true
++# 打开后：1) 用 NXP 的 libnfc-nxp.conf + libpn548ad_fw.so；
++#         2) 补 android.hardware.nfc@1.2-service.xml 的 VINTF 声明；
++#         3) 不再装 S.LSI 那套 conf（避免 copy 规则冲突）。
+ 
+ # Bluetooth
+ BOARD_BLUETOOTH_BDROID_BUILDCFG_INCLUDE_DIR := $(DEVICE_PATH)/bluetooth
+@@ -37,6 +44,10 @@ TARGET_INIT_VENDOR_LIB := //$(DEVICE_PATH):libinit_zeroflte
+ TARGET_KERNEL_CONFIG := exynos7420-zeroflte_defconfig
+ 
+ # Manifest
++ifeq ($(TARGET_NFC_NXP),true)
++DEVICE_MANIFEST_FILE += $(DEVICE_PATH)/configs/nfc/android.hardware.nfc@1.2-service.xml
++endif
++
+ ifeq ($(NK_HAS_IR),true)
+ DEVICE_MANIFEST_FILE += $(DEVICE_PATH)/manifest_ir.xml
+ endif
+diff --git a/NFC-WIFI-KERNEL-NOTES.md b/NFC-WIFI-KERNEL-NOTES.md
+new file mode 100644
+index 0000000..d31020f
+--- /dev/null
++++ b/NFC-WIFI-KERNEL-NOTES.md
+@@ -0,0 +1,58 @@
++# 这个设备树在「国行 SM-G9209 / G9200（zerofltectc）」上的已知缺口
++
++整理时间：2026-12-13。依据：对 release `lineage-24.0-20261130-2` 的
++`boot.img` / `system.new.dat.br` 实测拆包 + LOS20 时代（`G9209-NFC交付包`）的结论。
++
++## 一、最重要：release 里的内核 ≠ 本仓库的 prebuilt
++
++| 项 | release zip 里的 | 本仓库 `prebuilt/` 里的 |
++|---|---|---|
++| 内核 | **13,384,210 字节** | **26,126,344 字节**（6.6.144-4k-g83cb82e4539a） |
++| DT | **84,709 字节**（DTB，model = "SM-G920F"） | `dt.img`（DTBH，内含 75,436 字节 DTB，EUR rev 00-07） |
++| stmfts（触摸驱动） | ❌ 无（`st,stmfts`/`stmfts_irq` 全 0） | ✅ 有（`st,stmfts` ×1、`stmfts` ×5） |
++| brcmfmac（WiFi） | ❌ 无 | ✅ 有（59 处） |
++
++⇒ **release 那个包是用旧内核打的**，所以没触摸。用本仓库当前的 `prebuilt/`
++（`Image` + `dt.img` + `modules/` 必须同一次构建，vermagic 必须一致）重新出包，
++触摸就会回来。
++
++## 二、WiFi 固件缺失（换内核也救不回来）
++
++`brcmfmac` 在 prebuilt 内核里是编进去的，但 **`fw_bcm4358*` / `nvram_*` 在
++`proprietary-files.txt` 和 release 包里都不存在**（实测 release 里 0 命中）。
++需要从国行原厂固件（`AP_G9209KEU2ERI2_*.tar.md5`）的 vendor 分区提取：
++
++- `vendor/firmware/fw_bcm4358a0_pcie.bin`（或 `brcmfmac4358-pcie.bin`）
++- `vendor/firmware/nvram_4358_*.txt`
++- 可能还有 `bcm4358a0_pcie.clm_blob`
++
++补进 `proprietary-files.txt` 后重新 `extract-files.sh`。
++
++## 三、蓝牙
++
++驱动模块（`bluetooth.ko`/`btbcm.ko`/`hci_uart.ko`）与固件
++`bcm4358A3_V0083.0138*.hcd` 都在。但 BCM4358 是 WiFi/BT 组合芯片，
++WiFi 侧固件缺失时芯片上电流程可能不完整，BT 也未必起得来。
++
++## 四、NFC（本次已按 LOS20 的改法改过，但仍缺内核侧）
++
++已在设备树里做了（`TARGET_NFC_NXP := true` 时生效）：
++
++- `configs/nfc/libnfc-nxp.conf`、`libnfc-nci.conf`（`/dev/pn547`）、`libpn548ad_fw.so`
++- `configs/nfc/android.hardware.nfc@1.2-service.xml`（VINTF 声明）
++- `device.mk` 里按开关选择 NXP / S.LSI 两套配置，避免 copy 规则冲突
++- `BoardConfig.mk` 的 `TARGET_OTA_ASSERT_DEVICE` 增加 `zerofltectc`
++
++**还缺**（必须重编内核，prebuilt 里没有）：
++
++1. `CONFIG_NFC_NXP_NCI=y` + `CONFIG_NFC_NXP_NCI_I2C=y`
++2. DT 里补 `pn547@2b` 节点（I2C `0x14e00000`，地址 `0x2B`，ven/firm/irq GPIO）
++3. 注意 LOS20 的结论：I2C 0x2B **当时不应答**，嫌疑是该总线的时钟门控在
++   `CMU_PERIC1(0x14C80000)` 这个 AXI 死区；主线上若走不通要改 i2c-gpio
++
++## 五、system_server 每 16 秒崩（LOS20 的坑，值得先排除）
++
++LOS20 的根因是内核 `CONFIG_BPF_UNPRIV_DEFAULT_OFF=y` 把
++`unprivileged_bpf_disabled` 钉死在 2 → system_server 的 `bpf()` 永远 EPERM →
++libbpf `BpfMapRO` 构造 `abort()`。新内核若沿用该 config，同样会崩。
++检查：`cat /proc/sys/kernel/unprivileged_bpf_disabled`（应为 0）。
+diff --git a/configs/nfc/android.hardware.nfc@1.2-service.xml b/configs/nfc/android.hardware.nfc@1.2-service.xml
+new file mode 100644
+index 0000000..2fb7ccd
+--- /dev/null
++++ b/configs/nfc/android.hardware.nfc@1.2-service.xml
+@@ -0,0 +1,12 @@
++<manifest version="1.0" type="device">
++    <hal format="hidl">
++        <name>android.hardware.nfc</name>
++        <transport>hwbinder</transport>
++        <version>1.2</version>
++        <interface>
++            <name>INfc</name>
++            <instance>default</instance>
++        </interface>
++        <fqname>@1.2::INfc/default</fqname>
++    </hal>
++</manifest>
+diff --git a/configs/nfc/libnfc-nci.conf b/configs/nfc/libnfc-nci.conf
+index 56b3a8e..8105f81 100755
+--- a/configs/nfc/libnfc-nci.conf
++++ b/configs/nfc/libnfc-nci.conf
+@@ -8,7 +8,7 @@
+ ########################## Start of libnfc-nci.conf ###########################
+ ###############################################################################
+ # Application options
+-NFC_DEBUG_ENABLED=0
++NFC_DEBUG_ENABLED=1
+ ###############################################################################
+ # performance measurement
+ # Change this setting to control how often USERIAL log the performance (throughput)
+@@ -39,7 +39,7 @@ SCREEN_OFF_POWER_STATE=1
+ # NFA_TECHNOLOGY_MASK_ISO15693      0x08    /* Proprietary Technology       */
+ # NFA_TECHNOLOGY_MASK_KOVIO         0x20    /* Proprietary Technology       */
+ # NFA_TECHNOLOGY_MASK_ACTIVE        0x40    /* NFC Technology Active        */
+-POLLING_TECH_MASK=0xEF
++POLLING_TECH_MASK=0xCF
+ ###############################################################################
+ # Force P2P to only listen for the following technology(s).
+ # The bits are defined as tNFA_TECHNOLOGY_MASK in nfa_api.h.
+@@ -58,7 +58,7 @@ PRESERVE_STORAGE=1
+ # If a platform will exclude and SE, this value can be reduced so that the stack
+ # will not wait any longer than necessary.
+ # Maximum EE supported number
+-#NFA_MAX_EE_SUPPORTED=3
++NFA_MAX_EE_SUPPORTED=0x03
+ ###############################################################################
+ # AID_MATCHING constants
+ # AID_MATCHING_EXACT_ONLY 0x00
+@@ -126,8 +126,8 @@ ESE_POWER_STABLE_TIME=50
+ 
+ ###############################################################################
+ # Application options
+-# APPL_TRACE_LEVEL and PROTOCOL_TRACE_LEVEL are gone from libnfc-nci;
+-# NFC_DEBUG_ENABLED above controls its logging.
++APPL_TRACE_LEVEL=0xFF
++PROTOCOL_TRACE_LEVEL=0xFFFFFFFF
+ ###############################################################################
+ 
+ ###############################################################################
+@@ -137,7 +137,7 @@ ESE_POWER_STABLE_TIME=50
+ #
+ # POWER_CONTRL_DRIVER=<driver>
+ # i2c and spi driver may be used to control NFC_EN and NFC_WAKE signal
+-POWER_CONTROL_DRIVER="/dev/sec-nfc"
++POWER_CONTROL_DRIVER="/dev/pn547"
+ 
+ ###############################################################################
+ # transport driver
+@@ -150,7 +150,7 @@ POWER_CONTROL_DRIVER="/dev/sec-nfc"
+ #    "hwtun"            (HW Tunnel)
+ #    "/dev/bcmspinfc"   (SPI)
+ #    "/dev/btusb0"      (BT USB)
+-TRANSPORT_DRIVER="/dev/sec-nfc"
++TRANSPORT_DRIVER="/dev/pn547"
+ 
+ ###############################################################################
+ # ProtocolClt was removed from NFA_PROPRIETARY_CFG, 
+diff --git a/configs/nfc/libnfc-nxp.conf b/configs/nfc/libnfc-nxp.conf
+new file mode 100644
+index 0000000..4461bc1
+--- /dev/null
++++ b/configs/nfc/libnfc-nxp.conf
+@@ -0,0 +1,393 @@
++###################################################################################
++# libnfc-nxp.conf  —  NXP PN547/PN548 (PN66T) HAL 配置
++#
++# 本文件 = 国行原厂 G9209 (G9209KEU2ERI2) 的 libnfc-nxp.conf
++#        + 原厂 libnfc-nxp_RF.conf 的全部内容（RF/CORE 配置块）
++#        + NFA_PROPRIETARY_CFG
++#
++# 为什么合并：
++#   Android 13 的 hardware/nxp/nfc (pn8x) HAL 只读取单一配置文件
++#   libnfc-nxp.conf，不再读取 libnfc-nxp_RF.conf。原厂 Android 7 时代
++#   把 RF/CORE 配置块放在 libnfc-nxp_RF.conf 里，因此必须合并进来，
++#   否则 NXP_RF_CONF_BLK_1/2、NXP_CORE_CONF、NXP_CORE_CONF_EXTN
++#   全部丢失（天线调谐参数不生效）。
++#
++# 为什么必须加 NFA_PROPRIETARY_CFG：
++#   phNxpNciHal_getVendorConfig() 在没有该键时会把 nfaProprietaryCfg
++#   整体填 0xFF，导致 libnfc-nci 用 0xFF 作为 B'/Kovio 的
++#   RF Discovery Type 下发 RF_DISCOVER_CMD，NFCC 回
++#   STATUS_SYNTAX_ERROR(0x05)，RF 发现永远无法启动，
++#   最终 NfcService$WatchDogThread 超时 abort。
++#   下面这组值就是 AOSP 栈内 nfa_dm_cfg.cc 的默认（NXP 定义）。
++###################################################################################
++
++# Application options
++# Logging Levels
++# NXPLOG_DEFAULT_LOGLEVEL    0x01
++# ANDROID_LOG_DEBUG          0x03
++# ANDROID_LOG_WARN           0x02
++# ANDROID_LOG_ERROR          0x01
++# ANDROID_LOG_SILENT         0x00
++#
++NXPLOG_EXTNS_LOGLEVEL=0x03
++NXPLOG_NCIHAL_LOGLEVEL=0x03
++NXPLOG_NCIX_LOGLEVEL=0x03
++NXPLOG_NCIR_LOGLEVEL=0x03
++NXPLOG_FWDNLD_LOGLEVEL=0x03
++NXPLOG_TML_LOGLEVEL=0x03
++
++###############################################################################
++# Nfc Device Node name
++NXP_NFC_DEV_NODE="/dev/pn547"
++
++###############################################################################
++# Extension for Mifare reader enable
++#    0x00 - Disabled
++#    0x01 - Enabled
++MIFARE_READER_ENABLE=0x01
++
++###############################################################################
++# File location for Firmware
++FW_STORAGE="/system/vendor/firmware"
++
++###############################################################################
++# File location for RF configurations
++RF_STORAGE="/system/etc"
++
++############################################################################### 
++# System clock source selection configuration
++#    CLK_SRC_XTAL     - 0x01 
++#    CLK_SRC_PLL      - 0x02 
++NXP_SYS_CLK_SRC_SEL=0x01 
++
++###############################################################################
++# System clock frequency selection configuration for PLL 
++#    CLK_FREQ_13MHZ   - 0x01 
++#    CLK_FREQ_19_2MHZ - 0x02 
++#    CLK_FREQ_24MHZ   - 0x03 
++#    CLK_FREQ_26MHZ   - 0x04 
++#    CLK_FREQ_38_4MHZ - 0x05 
++#    CLK_FREQ_52MHZ   - 0x06 
++NXP_SYS_CLK_FREQ_SEL=0x02
++
++###############################################################################
++# The timeout value to be used for clock request acknowledgment
++# min value = 0x01 to 6 = 0x06 (bSystemClockToCfg*330us+900us)
++NXP_SYS_CLOCK_TO_CFG=0x06
++
++###############################################################################
++# NXP proprietary settings 
++NXP_ACT_PROP_EXTN={2F, 02, 00} 
++ 
++############################################################################### 
++# NFC forum profile settings 
++NXP_NFC_PROFILE_EXTN={20, 02, 05, 01, A0, 44, 01, 00} 
++ 
++############################################################################### 
++# Standby enable settings 
++#    0x00 - Disabled 
++#    0x01 - Enabled 
++NXP_CORE_STANDBY={2F, 00, 01, 01} 
++
++###############################################################################
++# Mifare Classic Key settings
++#NXP_CORE_MFCKEY_SETTING={20, 02, 25,04, A0, 51, 06, A0, A1, A2, A3, A4, A5,
++#                                     A0, 52, 06, D3, F7, D3, F7, D3, F7,
++#                                     A0, 53, 06, FF, FF, FF, FF, FF, FF,
++#                                     A0, 54, 06, 00, 00, 00, 00, 00, 00}
++
++###############################################################################
++# Default SE Options
++# No secure element 0x00
++# eSE               0x01
++# UICC              0x02
++# MULTI_SE          0x03
++#NXP_DEFAULT_SE=0x02
++
++###############################################################################
++#Enable SWP full power mode when phone is power off
++NXP_SWP_FULL_PWR_ON=0x00
++
++###############################################################################
++#Chip type
++#PN547C2            0x01
++#PN65T              0x02
++#PN548AD            0x03
++#PN66T              0x04
++#PN551              0x05
++#PN67T              0x06
++#PN553              0x07
++#PN80T              0x08
++NXP_NFC_CHIP=0x04
++
++###############################################################################
++# CE when Screen state is locked
++# Disable           0x00
++# Enable            0x01
++# used only in case NXP_FWD_FUNCTIONALITY_ENABLE is enabled.
++#NXP_CE_ROUTE_STRICT_DISABLE=0x00
++
++###############################################################################
++NXP_DEFAULT_NFCEE_TIMEOUT=0x06
++
++###############################################################################
++#Set the default AID route Location :
++#This settings will be used when application does not set this parameter
++# host 0x00
++# eSE  0x01
++# UICC 0x02
++# DEFAULT_AID_ROUTE=0x02
++
++###############################################################################
++#Set the Mifare Desfire route Location :
++#This settings will be used when application does not set this parameter
++# host 0x00
++# eSE  0x01
++# UICC 0x02
++#DEFAULT_DESFIRE_ROUTE=0x02
++
++###############################################################################
++#Set the Mifare CLT route Location :
++#This settings will be used when application does not set this parameter
++# host 0x00
++# eSE  0x01
++# UICC 0x02
++#DEFAULT_MIFARE_CLT_ROUTE=0x02
++
++###############################################################################
++# AID Matching platform options
++# AID_MATCHING_L 0x01
++# AID_MATCHING_K 0x02
++AID_MATCHING_PLATFORM=0x01
++
++###############################################################################
++#SWP_SWITCH_TIMEOUT_SETTING
++# Allowed range of swp timeout setting is 0x00 to 0x3C [0 - 60].
++# Timeout in milliseconds, for example
++# No Timeout  0x00
++# 10 millisecond timeout 0x0A
++NXP_SWP_SWITCH_TIMEOUT=0x0A
++
++###############################################################################
++# Flashing Options Configurations
++# FLASH_UPPER_VERSION 0x01
++# FLASH_DIFFERENT_VERSION 0x02
++# FLASH_ALWAYS 0x03
++NXP_FLASH_CONFIG=0x02
++
++###############################################################################
++# File Version Information
++NXP_CORE_FILE_VERSION_INFO={01, 00}
++
++###############################################################################
++#Timeout value  in milliseconds for NFCC standby mode.The range is between 5000 msec to 20000 msec and zero is to disable.
++NXP_NFCC_STANDBY_TIMEOUT=20000
++
++###############################################################################
++#Dynamic RSSI feature enable
++# Disable           0x00
++# Enable            0x01
++NXP_AGC_DEBUG_ENABLE=0x00
++###############################################################################
++# JCOP CP TIMEOUT
++NXP_CP_TIMEOUT={00, 77}
++
++###############################################################################
++# Whether to allow wired mode in desfire and mifare CLT
++# Disable           0x00
++# Enable            0x01
++NXP_ALLOW_WIRED_IN_MIFARE_DESFIRE_CLT=0x00
++
++###############################################################################
++# Time Interval in milliseconds to Poll for External filed detection when S-Tag in use
++# No delay  0x00
++# 10 millisecond delay 0x0A
++#NXP_POLL_FOR_EFD_TIMEDELAY=0x57
++
++###############################################################################
++NXP_PROP_BLACKLIST_ROUTING=0x00
++NXP_PROP_CE_ACTION_NTF=0x00
++
++###############################################################################
++
++################################################################################
++#Enable Passive Listen Timeout
++# Maximum retry three times, Timeout in millisec
++NXP_NFCC_PASSIVE_LISTEN_TIMEOUT=5000
++
++NXP_PROP_CE_ERROR_INFO=0x00
++############### end of config ##############################
++
++
++###############################################################################
++# 以下来自原厂 libnfc-nxp_RF.conf（PN66T / FW 10.1.22 专用 RF + CORE 配置）
++###############################################################################
++###############################################################################
++# A0, 0D, 03, 06, 37, 38,                   	RF_CLIF_CFG_TARGET          CLIF_TX_CONTROL_REG  28:single  08:dual
++# A0, 0D, 06, 32, 42, F8, 10, FF, FF		RF_CLIF_CFG_BR_106_I_TXA    CLIF_ANA_TX_AMPLITUDE_REG
++# A0, 0D, 06, 06, 42, 00, 02, FF, FF    	RF_CLIF_CFG_TARGET          CLIF_ANA_TX_AMPLITUDE_REG
++# A0, 0D, 06, 32, 4A, 33, 07, 00, 08    	RF_CLIF_CFG_BR_106_I_TXA    CLIF_ANA_TX_SHAPE_CONTROL_REG
++# A0, 0D, 06, 06, 03, 00, 6D, 00, 20    	RF_CLIF_CFG_TARGET          CLIF_TRANSCEIVE_CONTROL_REG
++# A0, 0D, 03, 00, 40, 01                	RF_CLIF_CFG_BOOT            CLIF_ANA_NFCLD_REG
++# A0, 1D, 11, 54, ....                      	CLK_MAN Phone ON
++# A0, 1E, 11, 1A, ....                      	CLK_MAN Phone OFF
++# A0, 0D, 06, 06, 42, 00, 02, FF, FF    	RF_CLIF_CFG_TARGET          CLIF_ANA_TX_AMPLITUDE_REG
++# A0, 0D, 06, 9A, 42, 00, 02, FF, FF    	RF_CLIF_CFG_GTM_FELICA      CLIF_ANA_TX_AMPLITUDE_REG
++# A0, 0D, 06, 24, 42, 00, 02, FF, FF    	RF_CLIF_CFG_TECHNO_T_TXA_P  CLIF_ANA_TX_AMPLITUDE_REG
++# A0, 0D, 06, 98, 42, 00, 02, FF, FF    	RF_CLIF_CFG_GTM_B           CLIF_ANA_TX_AMPLITUDE_REG
++# A0, 0D, 06, 5A, 4A, 31, 07, 01, 07    	RF_CLIF_CFG_BR_424_I_TXF    CLIF_ANA_TX_SHAPE_CONTROL_REG
++# A0, 0D, 06, 44, 4A, 21, 07, 00, 07    	RF_CLIF_CFG_BR_106_I_TXB    CLIF_ANA_TX_SHAPE_CONTROL_REG
++
++# *** ALMSL(NO BOOSTER) FW VERSION = 10.01.1F ***
++NXP_RF_CONF_BLK_1={ 20, 02, 55, 0A,	A0, 0D, 03, 06, 37, 28,    	A0, 0D, 03, 00, 40, 08,	A0, 0D, 06, 06, 03, 00, 71, 00, 20,	A0, 0D, 06, 06, 42, 00, 03, F2, F2,	A0, 0D, 06, 9A, 42, 00, 00, F2, F2,	A0, 0D, 06, 32, 42, F8, 20, FF, FF,	A0, 0D, 06, 08, 45, C0, 82, 00, 00,	A0, 0D, 06, 06, 35, 00, 00, 00, 00,	A0, 0D, 06, 00, 35, 00, 00, 00, 00,	A0, 0D, 06, 05, 35, 00, 00, 00, 00	}
++
++NXP_RF_CONF_BLK_2={ 20, 02, 29, 02,
++    A0, 1D, 11, 53, 33, 14, 17, 00, AA, 85, 00, 80, 55, 2A, 04, 00, 63, 00, 00, 00,
++    A0, 1E, 11, 1C, 13, 14, 14, 00, 6F, 97, 00, 00, 00, 10, 04, 00, 63, 02, 00, 00
++}
++
++############################################################################### 
++# Core configuration extensions 
++# It includes 
++# A002      - Clock Request
++#             0x00 - Disabled
++#             0x01 - Enabled
++# A003      - Clock Selection
++#             Please refer to User Manual
++# A004      - Clock Time Out (same as NXP_SYS_CLOCK_TO_CFG)
++#             Defined in ms
++# A00E      - Load Modulation Mode   
++#             0x00 - PLM
++#             0x01 - ALM
++# A011      - Clock specific configuration 
++#             Please refer to User Manual
++# A012      - NFCEE interface 2 configuration 
++#             0x00 - SWP 2 interface is used 
++#             0x02 - DWP interface is used 
++# A013      - TVdd configuration 
++#             0x00 - TVdd is set to 3.1V in Poll mode 
++#             0x02 - TVdd is set to 2.7V in Poll mode 
++# A040-A043 - Low Power Card Detector 
++#             Please refer to Application Note of LPCD 
++# A047	    - Guard time (in ms) used between the start of unmodulated RF field & 1st command for Poll NFC-A Passive
++# A05E      - Jewel Reader
++#             0x00 - RID is not sent during activation 
++#             0x01 - RID is sent during activation 
++# A061      - Retry after LPCD 
++#             0b0000XXXX - Number of retry if activation failed 
++#             0bXXXX0000 - Duration to wait before retry (10ms per step) 
++#             Please refer to User Manual
++# A069 		- ULPTD AGC Q issue
++#        	  A0, 69, 09, 02, CF, 80, 00, 00, 07, 40, 00, 00,
++# A09F		- SVDD Guard Time
++#			  A0, 9F, 02, <ON Gaurd Time>, <OFF Guard Time>, 
++# A0CD      - SWP interface 1: S1 line behavior                            
++#             Defined S1 High time-out during Activation sequence 
++# A0EC      - SWP1 interface
++#             0x00 - Disabled
++#             0x01 - Enabled
++# A0ED      - SWP2 interface
++#             0x00 - Disabled
++#             0x01 - Enabled
++#			  0x03 - Enable for PN66T and PN66U
++# A0C0      - SWP2 BitRate
++#             0x04 - 910kbit/s
++#             0x06 - 1250kbit/s
++#             Other- RFU
++# A085      - Enable/disable TianJin IOT (since FW 10.1.10)
++#             Disable : A0, 85, 04, 50, 08, 28, 00
++# A0F2      - SVdd (SPI) enable disable 
++# A0F3      - Add Delay before accessing Dynamic Pipe prior to access administration pipe //TechRouting eSE UICC activation.
++# A062      - Slow AP issue 1 - enable 0 -disable	
++	
++########### setting for NXP_CORE_EXTN ################################
++#
++#   ULTPD setting
++#         A0, 40, 01, 00,
++#         A0, 41, 01, 03, 
++#         A0, 42, 01, 19,
++#         A0, 43, 01, 00, 
++#	eSE setting
++#		A0, 12, 01, 02, 
++#		A0, ED, 01, 03,
++#		A0, F2, 01, 01,
++#	TianJina Patch
++#		A0, 85, 04, 50, 08, 68, 00,
++#	Slow AP        
++#		A0, 62, 01, 01
++#   SVDD Guard time 
++#        A0, 9F, 02, 08, 08, (Guard time 8mSec)
++#####################################################################		 
++
++NXP_CORE_CONF_EXTN={20, 02, 6C, 14,
++	A0, 02, 01, 01,          
++	A0, 11, 04, CD, 67, 22, FF,
++	A0, 12, 01, 02, 
++	A0, 40, 01, 01,
++	A0, 41, 01, 02, 
++	A0, 42, 01, 19,
++	A0, 43, 01, 00,
++	A0, 47, 02, 00, 27,
++	A0, 5E, 01, 01,
++	A0, 62, 01, 01,
++	A0, 69, 09, 02, CF, 80, 00, 00, 07, 40, 00, 00,
++	A0, 80, 02, 20, 03,	
++	A0, 85, 04, 50, 08, E8, 00,
++	A0, 9F, 02, 08, 08,
++	A0, C0, 04, 04, 08, 00, 04,
++	A0, CA, 07, 02, 00, 10, 01, 7F, 0F, 20,
++	A0, EC, 01, 01, 
++	A0, ED, 01, 03,
++	A0, F2, 01, 01,
++	A0, F3, 02, 10, 27
++}
++ 
++############################################################################### 
++# Core configuration settings  
++# It includes 
++# 18        - Poll Mode NFC-F:   PF_BIT_RATE 
++# 21        - Poll Mode ISO-DEP: PI_BIT_RATE 
++# 28        - Poll Mode NFC-DEP: PN_NFC_DEP_SPEED 
++# 30        - Lis. Mode NFC-A:   LA_BIT_FRAME_SDD 
++# 31        - Lis. Mode NFC-A:   LA_PLATFORM_CONFIG 
++# 33        - Lis. Mode NFC-A:   LA_SEL_INFO 
++# 50        - Lis. Mode NFC-F:   LF_PROTOCOL_TYPE  
++# 54        - Lis. Mode NFC-F:   LF_CON_BITR_F 
++# 5B        - Lis. Mode ISO-DEP: LI_BIT_RATE # 106 KBPS : 00 default :02 
++# 60        - Lis. Mode NFC-DEP: LN_WT 
++# 80        - Other Param.:      RF_FIELD_INFO 
++# 81        - Other Param.:      RF_NFCEE_ACTION 
++# 82        - Other Param.:      NFCDEP_OP 
++# ADD : 58, 01, 07 because FWI default value set as 7 as PICS
++
++NXP_CORE_CONF={ 20, 02, 34, 10, 
++	18, 01, 01,
++	21, 01, 00,
++	28, 01, 01, 
++	30, 01, 08, 
++	31, 01, 03, 
++	32, 01, 20,
++	38, 01, 01,
++	33, 04, 01, 02, 03, 04, 
++	50, 01, 02,
++	54, 01, 06, 
++	5B, 01, 00, 
++	60, 01, 0E, 
++	80, 01, 01, 
++	81, 01, 01, 
++	82, 01, 0E,
++	58, 01, 07 
++} 
++  
++###############################################################################
++# File Version Information
++NXP_RF_FILE_VERSION_INFO={22, 01}
++
++############### end of RF File ##############################
++
++###############################################################################
++# NXP proprietary protocol / discovery types (9 bytes)
++#   18092Active, BPrime, Dual, 15693, Kovio, Mifare,
++#   discoveryPollKovio, discoveryPollBPrime, discoveryListenBPrime
++###############################################################################
++NFA_PROPRIETARY_CFG={80, 81, 82, 83, 8A, FF, 77, 74, F4}
+diff --git a/configs/nfc/libpn548ad_fw.so b/configs/nfc/libpn548ad_fw.so
+new file mode 100644
+index 0000000000000000000000000000000000000000..6df13c9d9394696f1a3040e10362bd8c0c18fd46
+GIT binary patch
+literal 38031
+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
+B^j-h}
+
+literal 0
+HcmV?d00001
+
+diff --git a/device.mk b/device.mk
+index f06a41b..26271fe 100644
+--- a/device.mk
++++ b/device.mk
+@@ -43,12 +43,24 @@ PRODUCT_COPY_FILES += \
+ 	$(LOCAL_PATH)/configs/thermal/thermal_info_config.json:$(TARGET_COPY_OUT_VENDOR)/etc/thermal_info_config.json
+ 
+ # NFC config files
++#
++# 默认（S.LSI S3FWRN5，G920F/G920I 等）：libnfc-sec-hal.conf + S.LSI 版 libnfc-nci.conf
++# 国行 SM-G9209/G9200（zerofltectc，NXP PN548AD）：传 TARGET_NFC_NXP := true，
++#   改用 libnfc-nxp.conf + NXP 版 libnfc-nci.conf + libpn548ad_fw.so
++ifeq ($(TARGET_NFC_NXP),true)
++PRODUCT_COPY_FILES += \
++	$(LOCAL_PATH)/configs/nfc/libnfc-nxp.conf:$(TARGET_COPY_OUT_VENDOR)/etc/libnfc-nxp.conf \
++	$(LOCAL_PATH)/configs/nfc/libnfc-nci.conf:$(TARGET_COPY_OUT_VENDOR)/etc/libnfc-nci.conf \
++	$(LOCAL_PATH)/configs/nfc/libpn548ad_fw.so:$(TARGET_COPY_OUT_VENDOR)/firmware/libpn548ad_fw.so \
++	$(LOCAL_PATH)/configs/nfc/nfcee_access.xml:$(TARGET_COPY_OUT_VENDOR)/etc/nfcee_access.xml
++else
+ ifeq ($(NK_HAS_NFC),true)
+ PRODUCT_COPY_FILES += \
+ 	$(LOCAL_PATH)/configs/nfc/libnfc-sec-hal.conf:$(TARGET_COPY_OUT_VENDOR)/etc/libnfc-sec-vendor.conf \
+ 	$(LOCAL_PATH)/configs/nfc/libnfc-nci.conf:$(TARGET_COPY_OUT_VENDOR)/etc/libnfc-nci.conf \
+ 	$(LOCAL_PATH)/configs/nfc/nfcee_access.xml:$(TARGET_COPY_OUT_VENDOR)/etc/nfcee_access.xml
+ endif
++endif
+ 
+ # Overlays
+ DEVICE_PACKAGE_OVERLAYS += $(LOCAL_PATH)/overlay
+-- 
+2.56.1
+

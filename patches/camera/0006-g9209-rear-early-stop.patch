@@ -1,0 +1,61 @@
+diff --git a/drivers/media/platform/samsung/exynos7420-cam.c b/drivers/media/platform/samsung/exynos7420-cam.c
+index f8b51e5..e927351 100644
+--- a/drivers/media/platform/samsung/exynos7420-cam.c
++++ b/drivers/media/platform/samsung/exynos7420-cam.c
+@@ -3,6 +3,7 @@
+ 
+ #include <linux/bitfield.h>
+ #include <linux/clk.h>
++#include <linux/completion.h>
+ #include <linux/delay.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/i2c.h>
+@@ -171,6 +172,7 @@ struct exynos7420_cam {
+ 	struct mutex lock;
+ 
+ 	spinlock_t dma_lock;
++	struct completion first_start;
+ 	struct list_head pending;
+ 	struct cam_buffer *slots[CAM_DMA_SLOTS];
+ 	void *discard;
+@@ -305,6 +307,8 @@ static irqreturn_t cam_irq(int irq, void *data)
+ 			goto lost_sync;
+ 		cam->active_slot = slot - 1;
+ 		cam->timestamp = ktime_get_ns();
++		if (cam->rear && !cam->sequence)
++			complete(&cam->first_start);
+ 	}
+ 
+ unlock:
+@@ -776,6 +780,15 @@ static void cam_hw_stop(struct exynos7420_cam *cam, bool stop_sensor)
+ 
+ 	if (cam->rear)
+ 		dev_info(cam->dev, "rear DMA stopping FLITE0, sensor active %u\n", stop_sensor);
++	/*
++	 * A client can cancel while STREAMON is still loading the companion.
++	 * Clearing CAPTURE before the very first frame start leaves FLITE0
++	 * without a frame to drain, so LAST_CAPTURE never arrives. Keep DMA
++	 * buffers owned and IRQs live until the first valid start or timeout.
++	 */
++	if (cam->rear && stop_sensor &&
++	    !wait_for_completion_timeout(&cam->first_start, msecs_to_jiffies(120)))
++		dev_warn_ratelimited(cam->dev, "no first FLITE0 start before stop\n");
+ 	writel(0, cam->flite + FLITE_CAPTURE);
+ 	/* Keep the D-PHY running while FLITE drains the last DMA transaction. */
+ 	if (stop_sensor) {
+@@ -932,6 +945,7 @@ static int cam_start_streaming(struct vb2_queue *queue, unsigned int count)
+ 	       FLITE_MIPI | FLITE_MASK_LAST, cam->flite + FLITE_CTRL);
+ 	if (cam->rear)
+ 		dev_info(cam->dev, "rear DMA slots ready, enabling IRQ and capture\n");
++	reinit_completion(&cam->first_start);
+ 	enable_irq(cam->irq);
+ 	writel(FLITE_CAPTURE_ENABLE, cam->flite + FLITE_CAPTURE);
+ 
+@@ -1451,6 +1465,7 @@ static int cam_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	spin_lock_init(&cam->dma_lock);
++	init_completion(&cam->first_start);
+ 	mutex_init(&cam->lock);
+ 	INIT_LIST_HEAD(&cam->pending);
+ 	cam_fill_format(&cam->format, cam->rear ? 2664 : 1304,

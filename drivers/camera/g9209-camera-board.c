@@ -23,12 +23,20 @@
 #include <linux/property.h>
 
 #include "g9209-camera-board.h"
+#include "pinctrl-samsung.h"
 
 #define COMP_ADDR 0x3d
 #define SENSOR_ADDR 0x2d
 #define GPD7_MUX 0x13470160
 #define REAR_MCLK_MUX_MASK GENMASK(7, 0)
 #define REAR_MCLK_MUX 0x22
+#define C2_SCK BIT(4)
+#define C2_CS_N BIT(5)
+#define C2_MOSI BIT(7)
+
+static bool slow_upload;
+module_param(slow_upload, bool, 0400);
+MODULE_PARM_DESC(slow_upload, "Use the original GPIO timings for 73C2 firmware");
 
 static struct gpiod_lookup_table rear_gpio_table = {
 	.table = {
@@ -121,6 +129,97 @@ static void comp_spi_write(struct rear_board *p, u16 reg, u16 value)
 	comp_spi_xfer(p, tx, NULL, sizeof(tx));
 }
 
+/*
+ * The #16 DT only exposes the codec SPI master. For the bulk write, keep
+ * gpiolib ownership and use the same mapping, clock and lock as samsung_gpio_set.
+ * BUS0 is built in and samsung-pinctrl suppresses unbind. Never interpret the
+ * private data of a removable controller or assume a physical GPIO address.
+ */
+static struct samsung_pin_bank *comp_upload_bank(struct rear_board *p)
+{
+	struct gpio_device *gdev = gpiod_to_gpio_device(p->sck);
+	struct gpio_chip *gc;
+	struct samsung_pin_bank *bank;
+
+	if (slow_upload || !gdev || strcmp(gpio_device_get_label(gdev), "gpc3") ||
+	    gpio_device_get_desc(gdev, 4) != p->sck ||
+	    gpio_device_get_desc(gdev, 5) != p->cs ||
+	    gpio_device_get_desc(gdev, 6) != p->miso ||
+	    gpio_device_get_desc(gdev, 7) != p->mosi ||
+	    !gpiod_is_active_low(p->cs) || gpiod_is_active_low(p->sck) ||
+	    gpiod_is_active_low(p->mosi))
+		return NULL;
+	gc = gpio_device_get_chip(gdev);
+	if (!gc || gc->can_sleep || !gc->parent || !gc->parent->driver ||
+	    !gc->parent->driver->suppress_bind_attrs ||
+	    strcmp(dev_driver_string(gc->parent), "samsung-pinctrl") ||
+	    strcmp(dev_name(gc->parent), "13470000.pinctrl") ||
+	    !of_device_is_compatible(gc->parent->of_node, "samsung,exynos7-pinctrl"))
+		return NULL;
+	bank = gpiochip_get_data(gc);
+	if (!bank || &bank->gpio_chip != gc || bank->nr_pins != 8 ||
+	    !bank->pctl_base || bank->pctl_offset != 0x80 ||
+	    bank->type->reg_offset[PINCFG_TYPE_DAT] != 4 ||
+	    bank->drvdata->dev != gc->parent)
+		return NULL;
+	return bank;
+}
+
+/* Mode 0, MSB first. Re-read the bank on each byte so unrelated pins can
+ * change between bytes. Never hold the IRQ lock across a packet or sleep.
+ */
+static int comp_upload_byte(struct samsung_pin_bank *bank, u8 byte)
+{
+	void __iomem *dat = bank->pctl_base + bank->pctl_offset +
+			    bank->type->reg_offset[PINCFG_TYPE_DAT];
+	unsigned long flags;
+	u32 base, low;
+	int bit;
+
+	raw_spin_lock_irqsave(&bank->slock, flags);
+	base = readl(dat) & ~C2_MOSI;
+	if (base & (C2_CS_N | C2_SCK)) {
+		raw_spin_unlock_irqrestore(&bank->slock, flags);
+		return -EIO;
+	}
+	for (bit = 7; bit >= 0; --bit) {
+		low = base | ((byte & BIT(bit)) ? C2_MOSI : 0);
+		writel_relaxed(low, dat);
+		ndelay(60);
+		writel_relaxed(low | C2_SCK, dat);
+		ndelay(60);
+		writel_relaxed(low, dat);
+	}
+	/* Complete the last falling edge before handing the lock back. */
+	readl(dat);
+	raw_spin_unlock_irqrestore(&bank->slock, flags);
+	return 0;
+}
+
+static int comp_upload_packet(struct rear_board *p, struct samsung_pin_bank *bank,
+			      const u8 *tx, size_t len)
+{
+	int ret, off;
+	size_t i;
+
+	if (!bank) {
+		comp_spi_xfer(p, tx, NULL, len);
+		return 0;
+	}
+	ret = clk_enable(bank->drvdata->pclk);
+	if (ret)
+		return ret;
+	ret = gpiod_set_value(p->cs, 1);
+	udelay(2);
+	for (i = 0; !ret && i < len; ++i)
+		ret = comp_upload_byte(bank, tx[i]);
+	udelay(2);
+	off = gpiod_set_value(p->cs, 0);
+	udelay(5);
+	clk_disable(bank->drvdata->pclk);
+	return ret ?: off;
+}
+
 static u16 comp_spi_read(struct rear_board *p, u16 reg)
 {
 	u8 tx[6] = { 0x03 }, rx[6];
@@ -183,6 +282,8 @@ static int comp_upload(struct rear_board *p, const struct firmware *fw)
 	u32 expected = get_unaligned_le32(fw->data + len);
 	u32 received;
 	unsigned int retry;
+	struct samsung_pin_bank *bank = comp_upload_bank(p);
+	ktime_t start;
 	int ret;
 
 	for (off = 0; off < ARRAY_SIZE(setup); ++off) {
@@ -192,13 +293,18 @@ static int comp_upload(struct rear_board *p, const struct firmware *fw)
 		if (off == 0)
 			fsleep(1000);
 	}
+	start = ktime_get();
 	for (off = 0; off < fw->size; off += 256) {
 		size_t count = min_t(size_t, 256, fw->size - off);
 
 		memcpy(tx + 3, fw->data + off, count);
-		comp_spi_xfer(p, tx, NULL, 3 + count);
+		ret = comp_upload_packet(p, bank, tx, 3 + count);
+		if (ret)
+			return ret;
 		cond_resched();
 	}
+	dev_info(p->dev, "73C2 %s upload %zu bytes in %lld ms\n",
+		 bank ? "GPC3" : "GPIO", fw->size, ktime_ms_delta(ktime_get(), start));
 	for (off = 0; off < ARRAY_SIZE(crc_cmd); ++off) {
 		ret = comp_i2c_write(p, crc_cmd[off].reg, crc_cmd[off].value);
 		if (ret)

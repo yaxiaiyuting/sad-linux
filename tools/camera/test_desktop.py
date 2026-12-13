@@ -151,6 +151,8 @@ def check(work, spa, emulator, env):
     if not __debug__:
         raise RuntimeError("desktop regression needs Python assertions")
     Gst.init(None)
+    formatter = Gst.ElementFactory.find("g9209jpeg")
+    icc = formatter and formatter.get_rank() > Gst.ElementFactory.find("jifmux").get_rank()
     print("Host", Gst.version_string(), "with PipeWire 1.4.2 bridge and ARM64 Format pods")
     exe = bridge(spa, work)
     plugin = spa / "stage/opt/g9209-camera/lib/spa-0.2/libcamera/libspa-libcamera.so"
@@ -172,6 +174,10 @@ def check(work, spa, emulator, env):
                 session.capture(pack(rgb, fmt), front if is_front else rear, model, photo)
                 with Image.open(photo) as image:
                     assert image.format == "JPEG" and image.size == (192, 128)
+                    if icc:
+                        digest = hashlib.sha256(image.info["icc_profile"]).hexdigest()
+                        assert digest == "45c0bf5b473acc3c4400ebca0a54ce272262ced8cd6f3fe917fb3b07c47098a1"
+                        assert image.getexif().get(272) == model
                 pixels, info = load_photo(photo)
                 assert info["exifOrientation"] == (8 if is_front else 6)
                 assert info["displaySize"] == [128, 192]
@@ -186,4 +192,5 @@ def check(work, spa, emulator, env):
                 results[fmt, model, light] = errors
         finally:
             session.camera.set_state(Gst.State.NULL)
-    print(f"{len(results)} synthetic JPEG captures, unmirrored orientations, preview tags and sRGB defaults passed")
+    colour = "embedded sRGB ICC" if icc else "sRGB defaults"
+    print(f"{len(results)} synthetic JPEG captures, unmirrored orientations, preview tags and {colour} passed")

@@ -1,0 +1,115 @@
+diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -12,6 +12,7 @@
+ #include "debayer_cpu.h"
+ #include "g9209_neon.h"
+ 
++#include <algorithm>
+ #include <stdlib.h>
+ #include <sys/ioctl.h>
+ #include <time.h>
+@@ -37,9 +38,10 @@
+ /**
+  * \brief Constructs a DebayerCpu object
+  * \param[in] stats Pointer to the stats object to use
+- */
+-DebayerCpu::DebayerCpu(std::unique_ptr<SwStatsCpu> stats)
+-	: stats_(std::move(stats))
++ * \param[in] s5k2p2 Exclude non-image rows measured on the S5K2P2
++ */
++DebayerCpu::DebayerCpu(std::unique_ptr<SwStatsCpu> stats, bool s5k2p2)
++	: stats_(std::move(stats)), s5k2p2_(s5k2p2)
+ {
+ 	/*
+ 	 * Reading from uncached buffers may be very slow.
+@@ -552,6 +554,8 @@
+ 		    ~(inputConfig_.patternSize.width - 1);
+ 	window_.y = ((inputCfg.size.height - outputCfg.size.height) / 2) &
+ 		    ~(inputConfig_.patternSize.height - 1);
++	/* Leave centred crops (including 1080p) in their original position. */
++	window_.y = std::max(window_.y, firstImageRow(inputCfg.pixelFormat, inputCfg.size));
+ 	window_.width = outputCfg.size.width;
+ 	window_.height = outputCfg.size.height;
+ 
+@@ -850,6 +854,22 @@
+ 	inputBufferReady.emit(input);
+ }
+ 
++/*
++ * On SM-G9209, rows 0..12 of the full RAW10 readout and row 0 of the
++ * binned mode have non-image data. Keep an even origin and a valid row
++ * above it for interpolation. Both stats and pixels use this same window.
++ */
++int DebayerCpu::firstImageRow(PixelFormat format, const Size &size) const
++{
++	if (!s5k2p2_ || format != formats::SGRBG10)
++		return 0;
++
++	if (size == Size(5328, 3000))
++		return 14;
++
++	return size == Size(2664, 1500) ? 2 : 0;
++}
++
+ SizeRange DebayerCpu::sizes(PixelFormat inputFormat, const Size &inputSize)
+ {
+ 	Size patternSize = this->patternSize(inputFormat);
+@@ -873,9 +893,15 @@
+ 		return {};
+ 	}
+ 
++	/* With a nonzero top offset process2() needs a following line even
++	 * for the last output row. Reserve a whole Bayer pair at the bottom.
++	 */
++	unsigned int top = firstImageRow(inputFormat, inputSize);
++	unsigned int trim = top ? top + patternSize.height : 2 * borderHeight;
++
+ 	return SizeRange(Size(patternSize.width, patternSize.height),
+ 			 Size((inputSize.width - 2 * patternSize.width) & ~(patternSize.width - 1),
+-			      (inputSize.height - 2 * borderHeight) & ~(patternSize.height - 1)),
++			      (inputSize.height - trim) & ~(patternSize.height - 1)),
+ 			 patternSize.width, patternSize.height);
+ }
+ 
+diff --git a/src/libcamera/software_isp/debayer_cpu.h b/src/libcamera/software_isp/debayer_cpu.h
+--- a/src/libcamera/software_isp/debayer_cpu.h
++++ b/src/libcamera/software_isp/debayer_cpu.h
+@@ -27,7 +27,7 @@
+ class DebayerCpu : public Debayer, public Object
+ {
+ public:
+-	DebayerCpu(std::unique_ptr<SwStatsCpu> stats);
++	DebayerCpu(std::unique_ptr<SwStatsCpu> stats, bool s5k2p2 = false);
+ 	~DebayerCpu();
+ 
+ 	int configure(const StreamConfiguration &inputCfg,
+@@ -132,6 +132,7 @@
+ 	void setupInputMemcpy(const uint8_t *linePointers[]);
+ 	void shiftLinePointers(const uint8_t *linePointers[], const uint8_t *src);
+ 	void memcpyNextLine(const uint8_t *linePointers[]);
++	int firstImageRow(PixelFormat format, const Size &size) const;
+ 	void process2(const uint8_t *src, uint8_t *dst);
+ 	void process4(const uint8_t *src, uint8_t *dst);
+ 
+@@ -150,6 +151,7 @@
+ 	DebayerInputConfig inputConfig_;
+ 	DebayerOutputConfig outputConfig_;
+ 	std::unique_ptr<SwStatsCpu> stats_;
++	const bool s5k2p2_;
+ 	std::vector<uint8_t> lineBuffers_[kMaxLineBuffers];
+ 	unsigned int lineBufferLength_;
+ 	unsigned int lineBufferPadding_;
+diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -91,7 +91,8 @@
+ 	}
+ 	stats->statsReady.connect(this, &SoftwareIsp::statsReady);
+ 
+-	debayer_ = std::make_unique<DebayerCpu>(std::move(stats));
++	debayer_ = std::make_unique<DebayerCpu>(std::move(stats),
++					        sensor->model() == "s5k2p2");
+ 	debayer_->inputBufferReady.connect(this, &SoftwareIsp::inputReady);
+ 	debayer_->focusReady.connect(this, &SoftwareIsp::focusReady);
+ 	debayer_->outputBufferReady.connect(this, &SoftwareIsp::outputReady);

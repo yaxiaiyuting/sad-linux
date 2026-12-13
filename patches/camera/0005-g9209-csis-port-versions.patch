@@ -1,0 +1,29 @@
+diff --git a/drivers/media/platform/samsung/exynos7420-cam.c b/drivers/media/platform/samsung/exynos7420-cam.c
+index b1a67de..f8b51e5 100644
+--- a/drivers/media/platform/samsung/exynos7420-cam.c
++++ b/drivers/media/platform/samsung/exynos7420-cam.c
+@@ -71,3 +71,4 @@
+ #define CSIS_VERSION		0x00
+-#define CSIS7420_VERSION	0x9000100d
++#define CSIS0_V34_VERSION	0x9000000d
++#define CSIS1_V34_VERSION	0x9000100d
+ #define CSIS_CTRL		0x04
+@@ -486,2 +487,8 @@ static int cam_receiver_enable(struct exynos7420_cam *cam)
+ 
++/* Both ports use the v3.4 register map and report distinct version words. */
++static u32 cam_csi_expected_version(const struct exynos7420_cam *cam)
++{
++	return cam->rear ? CSIS0_V34_VERSION : CSIS1_V34_VERSION;
++}
++
+ static int cam_csi_start(struct exynos7420_cam *cam)
+@@ -491,3 +498,3 @@ static int cam_csi_start(struct exynos7420_cam *cam)
+ 
+-	if (readl(cam->csis + CSIS_VERSION) != CSIS7420_VERSION)
++	if (readl(cam->csis + CSIS_VERSION) != cam_csi_expected_version(cam))
+ 		return -ENODEV;
+@@ -706,3 +713,3 @@ static int cam_rear_check(struct exynos7420_cam *cam)
+ 	dev_info(cam->dev, "CSIS0 version=%#x\n", version);
+-	if (version != CSIS7420_VERSION)
++	if (version != cam_csi_expected_version(cam))
+ 		ret = -ENODEV;

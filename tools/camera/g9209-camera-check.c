@@ -159,6 +159,20 @@ static void patch_quantiles(const uint16_t *pixels, unsigned width, unsigned x0,
 	}
 }
 
+/* Keep the 180-degree pair symmetric and preserve the interior grid.
+ * S5K2P2 rows 0..12 (full) or 0 (binned) contain non-image data.
+ */
+static unsigned flat_y(unsigned row, unsigned height)
+{
+	unsigned margin = rear ? (height == 3000 ? 14 : 2) : 0;
+
+	if (row == 0)
+		return margin;
+	if (row == 6)
+		return height - 48 - margin;
+	return (row * (height - 48) / 6) & ~1U;
+}
+
 static void centre_patch(const uint16_t *pixels, unsigned width, unsigned height,
 			 uint32_t fourcc)
 {
@@ -173,7 +187,7 @@ static void centre_patch(const uint16_t *pixels, unsigned width, unsigned height
 		 */
 		printf(",\"flat48\":[");
 		for (unsigned row = 0; row < 7; ++row) {
-			unsigned y = (row * (height - 48) / 6) & ~1U;
+			unsigned y = flat_y(row, height);
 			for (unsigned col = 0; col < 9; ++col) {
 				unsigned x = (col * (width - 48) / 8) & ~1U;
 				printf("%s{\"xy\":[%u,%u]", row || col ? "," : "", x, y);
@@ -466,10 +480,10 @@ static void capture(unsigned width, unsigned height, unsigned count)
 		pixels = mapped[buf.index].ptr;
 		for (j = 0; j < buf.bytesused / 2; j++) {
 			uint16_t v = pixels[j];
-			require(v <= 1023, "pixel outside RAW10 range");
 			if (v < low) low = v;
 			if (v > high) high = v;
 		}
+		require(high <= 1023, "pixel outside RAW10 range");
 		require(high > 0, "all-zero frame");
 		printf("%ux%u frame %u, %u bytes, RAW10 sample range %u..%u\n",
 		       width, height, buf.sequence, buf.bytesused, low, high);

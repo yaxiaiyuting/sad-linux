@@ -8,6 +8,56 @@
 #include <sys/eventfd.h>
 #include "libcamera-source.cpp"
 
+static void check_choices(const std::array<std::pair<PixelFormat, uint32_t>, 6> &layouts)
+{
+	std::map<PixelFormat, std::vector<SizeRange>> supported;
+	for (auto [pix, id] : layouts)
+		supported[pix] = { SizeRange(Size(640, 480)), SizeRange(Size(1920, 1080)) };
+	auto ids = g9209_rgb_choices(StreamFormats(supported));
+	assert(ids.size() == 5 && ids.front() == SPA_VIDEO_FORMAT_RGBx);
+	supported[layouts[0].first].pop_back();
+	assert(g9209_rgb_choices(StreamFormats(supported)).empty());
+	supported.erase(layouts[0].first);
+	assert(g9209_rgb_choices(StreamFormats(supported)).empty());
+
+	alignas(8) uint8_t buf[4096];
+	spa_pod_builder b = SPA_POD_BUILDER_INIT(buf, sizeof(buf));
+	spa_pod_frame frame;
+	spa_pod_builder_push_object(&b, &frame, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
+	spa_pod_builder_add(&b, SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+			    SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw), 0);
+	g9209_add_layouts(&b, SPA_VIDEO_FORMAT_RGBA, ids);
+	g9209_add_srgb(&b);
+	spa_pod *fixed = static_cast<spa_pod *>(spa_pod_builder_pop(&b, &frame));
+	spa_video_info_raw single{};
+	assert(spa_format_video_raw_parse(fixed, &single) >= 0);
+	assert(single.format == SPA_VIDEO_FORMAT_RGBA && g9209_compatible(single));
+	spa_pod_builder_push_object(&b, &frame, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
+	spa_pod_builder_add(&b, SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+			    SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw), 0);
+	g9209_add_layouts(&b, ids.front(), ids);
+	g9209_add_srgb(&b);
+	spa_pod *offer = static_cast<spa_pod *>(spa_pod_builder_pop(&b, &frame));
+	for (auto [pix, id] : layouts) {
+		spa_pod *filter = static_cast<spa_pod *>(spa_pod_builder_add_object(&b,
+			SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+			SPA_FORMAT_VIDEO_format, SPA_POD_Id(id)));
+		spa_pod *out = nullptr;
+		assert(spa_pod_filter(&b, &out, id == SPA_VIDEO_FORMAT_RGBA ? fixed : offer,
+				      filter) >= 0 && out);
+		spa_pod_fixate(out);
+		spa_video_info_raw raw{};
+		assert(spa_format_video_raw_parse(out, &raw) >= 0 && raw.format == id);
+		assert(raw.transfer_function == SPA_VIDEO_TRANSFER_SRGB && g9209_compatible(raw));
+	}
+	spa_pod *other = static_cast<spa_pod *>(spa_pod_builder_add_object(&b,
+		SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+		SPA_FORMAT_VIDEO_format, SPA_POD_Id(SPA_VIDEO_FORMAT_NV12)));
+	spa_pod *out = nullptr;
+	assert(spa_pod_filter(&b, &out, offer, other) < 0);
+	std::puts("SPA ARM64: six RGB choices preserve all layouts and sRGB, unequal modes kept separate");
+}
+
 /* Reproduce a slow GNOME consumer with 2/4 completions in a single
  * eventfd burst. No PipeWire daemon or real camera is required.
  */
@@ -99,6 +149,7 @@ int main(int argc, char **argv)
 		{ formats::XBGR8888, SPA_VIDEO_FORMAT_RGBx }, { formats::XRGB8888, SPA_VIDEO_FORMAT_BGRx },
 		{ formats::ABGR8888, SPA_VIDEO_FORMAT_RGBA }, { formats::ARGB8888, SPA_VIDEO_FORMAT_BGRA },
 	}};
+	check_choices(layouts);
 	unsigned int layoutIndex = 0;
 	if (argc == 3) {
 		FILE *output = std::fopen((std::string(argv[2]) + "/transforms").c_str(), "wx");

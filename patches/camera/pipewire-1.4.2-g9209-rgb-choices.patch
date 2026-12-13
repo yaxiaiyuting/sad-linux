@@ -1,0 +1,118 @@
+diff --git a/spa/plugins/libcamera/libcamera-utils.cpp b/spa/plugins/libcamera/libcamera-utils.cpp
+index ef2584c..4aa2c20 100644
+--- a/spa/plugins/libcamera/libcamera-utils.cpp
++++ b/spa/plugins/libcamera/libcamera-utils.cpp
+@@ -229,7 +229,7 @@ static bool g9209_model(const std::string &model)
+ 	return model == "s5k4e6" || model == "s5k2p2";
+ }
+ 
+-static bool g9209_rgb(struct impl *impl, uint32_t format)
++static bool g9209_rgb_layout(uint32_t format)
+ {
+ 	switch (format) {
+ 	case SPA_VIDEO_FORMAT_RGB:
+@@ -238,12 +238,18 @@ static bool g9209_rgb(struct impl *impl, uint32_t format)
+ 	case SPA_VIDEO_FORMAT_BGRx:
+ 	case SPA_VIDEO_FORMAT_RGBA:
+ 	case SPA_VIDEO_FORMAT_BGRA:
+-		return g9209_model(impl->camera->properties().get(properties::Model).value_or(""));
++		return true;
+ 	default:
+ 		return false;
+ 	}
+ }
+ 
++static bool g9209_rgb(struct impl *impl, uint32_t format)
++{
++	return g9209_rgb_layout(format) &&
++	       g9209_model(impl->camera->properties().get(properties::Model).value_or(""));
++}
++
+ static void g9209_add_srgb(struct spa_pod_builder *b)
+ {
+ 	spa_pod_builder_add(b,
+@@ -299,6 +305,52 @@ static const struct format_info *find_format_info_by_media_type(uint32_t type,
+ 	return NULL;
+ }
+ 
++/* Aperture searches the entire caps list once per entry on the GTK main
++ * thread. Group equivalent RGB layouts under a single fixed size. Never
++ * combine sizes: independent width/height choices would invent new modes.
++ */
++static std::vector<uint32_t> g9209_rgb_choices(const StreamFormats &formats)
++{
++	std::vector<uint32_t> choices;
++	std::vector<Size> sizes;
++	for (const auto &pix : formats.pixelformats()) {
++		auto info = video_format_to_info(pix);
++		if (!info)
++			continue;
++		if (info->media_subtype != SPA_MEDIA_SUBTYPE_raw || pix.modifier() ||
++		    !g9209_rgb_layout(info->format))
++			return {};
++		if (choices.empty())
++			sizes = formats.sizes(pix);
++		else if (formats.sizes(pix) != sizes)
++			return {};
++		if (sizes.empty())
++			return {};
++		/* A fixed RGBA offer avoids repeated RGBx renegotiations when
++		 * Snapshot adds or removes its JPEG and viewfinder branches.
++		 */
++		if (info->format != SPA_VIDEO_FORMAT_RGBA)
++			choices.push_back(info->format);
++	}
++	return choices.size() == 5 ? choices : std::vector<uint32_t>{};
++}
++
++static void g9209_add_layouts(struct spa_pod_builder *b, uint32_t format,
++			       const std::vector<uint32_t> &choices)
++{
++	struct spa_pod_frame frame;
++	spa_pod_builder_prop(b, SPA_FORMAT_VIDEO_format, 0);
++	if (format == SPA_VIDEO_FORMAT_RGBA || choices.empty()) {
++		spa_pod_builder_id(b, format);
++		return;
++	}
++	spa_pod_builder_push_choice(b, &frame, SPA_CHOICE_Enum, 0);
++	spa_pod_builder_id(b, choices.front()); /* default, then all legal values */
++	for (auto id : choices)
++		spa_pod_builder_id(b, id);
++	spa_pod_builder_pop(b, &frame);
++}
++
+ static int score_size(Size &a, Size &b)
+ {
+ 	int x, y;
+@@ -327,6 +379,9 @@ spa_libcamera_enum_format(struct impl *impl, struct port *port, int seq,
+ 
+ 	const StreamConfiguration& streamConfig = impl->config->at(0);
+ 	const StreamFormats &formats = streamConfig.formats();
++	std::vector<uint32_t> layouts;
++	if (g9209_model(impl->camera->properties().get(properties::Model).value_or("")))
++		layouts = g9209_rgb_choices(formats);
+ 
+ 	result.id = SPA_PARAM_EnumFormat;
+ 	result.next = start;
+@@ -353,6 +408,11 @@ next_fmt:
+ 		goto next_fmt;
+ 	}
+ 
++	if (!layouts.empty() && info->format != SPA_VIDEO_FORMAT_RGBA &&
++	    info->format != layouts.front()) {
++		port->fmt_index++;
++		goto next_fmt;
++	}
+ 	num_sizes = formats.sizes(format).size();
+ 	if (num_sizes > 0 && port->size_index <= num_sizes) {
+ 		if (port->size_index == 0) {
+@@ -392,8 +452,7 @@ next_fmt:
+ 			0);
+ 
+ 	if (info->media_subtype == SPA_MEDIA_SUBTYPE_raw) {
+-		spa_pod_builder_prop(&b, SPA_FORMAT_VIDEO_format, 0);
+-		spa_pod_builder_id(&b, info->format);
++		g9209_add_layouts(&b, info->format, layouts);
+ 		if (g9209_rgb(impl, info->format))
+ 			g9209_add_srgb(&b);
+ 	}

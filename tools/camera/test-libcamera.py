@@ -51,15 +51,39 @@ def run_tests(source, build, prefix, cross_file, work, chart_matrices, desktop_s
 
     subprocess.run([*emulator, build / "src/apps/ipa-verify/ipa_verify", ipa],
                    env=env, check=True)
+    isp = source / "src/libcamera/software_isp"
+    if (isp / "g9209_neon.h").is_file():
+        neon = work / "test-neon"
+        subprocess.run([compiler, *cxxflags, *flags, "-Wall", "-Wextra", "-Werror",
+                        "-Wno-unused-parameter", "-I" + str(isp), HERE / "test-neon.cpp",
+                        "-o", neon, *ldflags], check=True)
+        subprocess.run([*emulator, neon], env=env, check=True, timeout=60)
+    private = [compiler, *cxxflags, *flags, "-DLIBCAMERA_BASE_PRIVATE",
+               "-include", "config.h", "-I" + str(build), "-I" + str(build / "include"),
+               "-I" + str(isp)]
+    link = [*ldflags, "-L" + str(lib), "-Wl,-rpath-link," + str(lib),
+            "-lcamera", "-lcamera-base", "-lyaml", "-lpthread"]
+    if "class PreviewWorker;" in (isp / "debayer_cpu.h").read_text():
+        preview = work / "test-preview"
+        subprocess.run([*private, HERE / "test-preview.cpp", "-o", preview, *link], check=True)
+        run = subprocess.run([*emulator, preview], env=env, capture_output=True, text=True, timeout=120)
+        print(run.stdout, end="")
+        # memfd-backed fixtures have no DMA_BUF_IOCTL_SYNC implementation.
+        errors = [line for line in run.stderr.splitlines() if not (
+            "DmaBufAllocator" in line and "Unable to sync dma fd" in line
+            and "Inappropriate ioctl for device" in line)]
+        if errors:
+            print("\n".join(errors), file=sys.stderr)
+        run.check_returncode()
+        if any("ERROR" in line or "FATAL" in line for line in errors):
+            raise RuntimeError("unexpected preview test error")
+        private.append("-DG9209_PARALLEL_PREVIEW")
     test = work / "test-ipa"
-    subprocess.run([compiler, *cxxflags, *flags, "-DLIBCAMERA_BASE_PRIVATE",
-                    "-include", "config.h", "-I" + str(build), "-I" + str(build / "include"),
-                    "-I" + str(source / "src/libcamera/software_isp"),
+    subprocess.run([*private,
                     "-I" + str(source / "src/libcamera/pipeline/simple"),
                     "-I" + str(source / "src/apps/cam"),
                     "-I" + str(source / "src/apps/common"), source / "src/apps/common/ppm_writer.cpp",
-                    HERE / "test-ipa.cpp", "-o", test, *ldflags, "-L" + str(lib),
-                    "-Wl,-rpath-link," + str(lib), "-lcamera", "-lcamera-base", "-lyaml", "-lpthread"],
+                    HERE / "test-ipa.cpp", "-o", test, *link],
                    check=True)
     fine = work / "fine"
     fine.mkdir()

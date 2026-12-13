@@ -34,8 +34,33 @@ done
 if ! grep -Fq 'static DEVICE_ATTR_RO(g9209_frame_counts);' "$work/host/$host"; then
     patch -d "$work/host" --batch --forward --fuzz=0 -p1 < "$repo/patches/camera/0002-g9209-rear-receiver.patch"
 fi
+# External modules use the headers of the target build. A front-only input
+# tree can still contain the pre-CCF receiver even when building for #16.
+clock_header=include/dt-bindings/clock/exynos7-clk.h
+headers="$build/source"
+if [[ ! -r "$headers/$clock_header" ]]; then
+    headers="$kernel"
+fi
+if grep -q '^#define CLK_ACLK_CAM0_CSIS0[[:space:]]' "$headers/$clock_header" &&
+   ! grep -q '^#define TOP0_CC_PLL_PARENT' "$work/host/$host"; then
+    # The running kernel must already provide the clock IDs. Only extract
+    # the receiver change here. Never edit the live clock driver or DTS.
+    awk -v file="a/$host" '/^diff --git / { selected = ($3 == file) } selected' \
+        "$repo/patches/camera/0003-g9209-rear-top0-clocks.patch" |
+        patch -d "$work/host" --batch --forward --fuzz=0 -p1
+    grep -q '^#define TOP0_CC_PLL_PARENT' "$work/host/$host"
+fi
 if ! grep -Eq '^#define S5K4E6_MBUS_CODE[[:space:]]+MEDIA_BUS_FMT_SGRBG10_1X10$' "$work/host/$front"; then
     patch -d "$work/host" --batch --forward --fuzz=0 -p1 < "$repo/patches/camera/0004-g9209-front-bayer-order.patch"
+fi
+if ! grep -q '^#define CSIS0_V34_VERSION' "$work/host/$host"; then
+    patch -d "$work/host" --batch --forward --fuzz=0 -p1 < "$repo/patches/camera/0005-g9209-csis-port-versions.patch"
+fi
+if ! grep -q 'struct completion first_start;' "$work/host/$host"; then
+    patch -d "$work/host" --batch --forward --fuzz=0 -p1 < "$repo/patches/camera/0006-g9209-rear-early-stop.patch"
+fi
+if ! grep -q '^static int s5k4e6_write_pair(' "$work/host/$front"; then
+    patch -d "$work/host" --batch --forward --fuzz=0 -p1 < "$repo/patches/camera/0007-g9209-front-linear-exposure.patch"
 fi
 "$repo/tools/camera/test-receiver.sh" "$work/host/$host"
 "$repo/tools/camera/test-sensor-modes.sh" "$work/host/$front"
@@ -55,6 +80,7 @@ done
 "$work/test-raw"
 python3 -B "$repo/tools/camera/test-calibrate.py" "$work/test-raw"
 install -m 0755 "$repo/tools/camera/rear-sensor-check.py" "$stage/bin/"
+install -m 0755 "$repo/tools/camera/load-camera-modules.py" "$stage/bin/"
 sed -n 's/^#define UTS_VERSION "\(.*\)"$/\1/p' "$build/include/generated/utsversion.h" \
     > "$stage/bin/kernel-version"
 test -s "$stage/bin/kernel-version"

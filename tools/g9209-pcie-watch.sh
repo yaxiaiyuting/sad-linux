@@ -5,15 +5,14 @@
 # ----
 # WiFi 的死法是"静默断链"：PCIe0 的 DBI/config 寄存器域整体读回 0xffffffff，
 # 端点与根端口同时失联，modem（PCIe1，同驱动同代码路径）正常。
-# 没有任何 PCIe 错误中断、没有 AER 记录、没有 LINK_DOWN —— 硬件不再响应，
-# 但不报错。IRQ58（brcmf 的 MSI）从失联那一刻起完全冻结。
+# 失联时 brcmfmac 的 MSI 计数停止增长。ELBI 的断链指示可能已锁存，
+# 正常建链也可能留下 IRQ_LEVEL[4]，需结合配置空间和 IRQ_SPECIAL 区分。
 #
 # 已排除：内核/DTB 变化（同 sha256）、后摄 probe、S2MPB02 BUCK2（它是
 #         VDDD_CORE_0.8V_COMP，后摄 companion ISP 供电）。
 #
-# 因此必须在"从正常变 0xff"的那一瞬间抓到全部上下文。本脚本每 0.25 秒
-# 同时采样 PCIe 寄存器、所有 regulator 状态、FSYS1 时钟，一旦检测到
-# 端点 config 变成 0xffffffff，立刻 dump 前后若干帧。
+# 每 0.25 秒检查 PCIe 配置 ID、中断和载波。iw 与 NM 在旁路线程低频更新。
+# 任一 ID 变成 0xffffffff 时留存供电与时钟快照。载波丢失单独记录。
 #
 # 用法
 # ----
@@ -24,6 +23,7 @@
 #
 # 建议开机自启（用 systemd-run 或装成 service），这样早期故障也能抓。
 set -u
+umask 077
 
 DIR=/var/log/g9209-pcie-watch
 PIDF=$DIR/watch.pid
@@ -32,19 +32,44 @@ EVT=$DIR/event-$(date +%Y%m%d-%H%M%S).log
 IF=wlp1s0
 EP=0000:01:00.0
 RP=0000:00:00.0
+SAMPLER=$(dirname "$(realpath "$0")")/g9209-pcie-samples.py
 
 mkdir -p "$DIR"
 
+watch_pid() {
+    local pid arg
+    [ -r "$PIDF" ] || return 1
+    read -r pid < "$PIDF" || return 1
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    [ -r "/proc/$pid/cmdline" ] || return 1
+    while IFS= read -r -d '' arg; do
+        if [ "${arg##*/}" = g9209-pcie-watch.sh ]; then
+            printf '%s\n' "$pid"
+            return 0
+        fi
+    done < "/proc/$pid/cmdline"
+    return 1
+}
+
 sample_once() {
-    local ts ep rp irq58 to sig nm
+    local ts ep rp irq58 to sig nm carrier
     ts=$(date '+%F %T.%3N')
-    ep=$(setpci -s "$EP" 00.l 2>/dev/null || echo ERR)
     rp=$(setpci -s "$RP" 00.l 2>/dev/null || echo ERR)
+    [[ "$rp" =~ ^[0-9a-f]{8}$ ]] || rp=ERR
+    ep=SKIP
+    if [ "$rp" = a574144d ]; then
+        ep=$(setpci -s "$EP" 00.l 2>/dev/null || echo ERR)
+        [[ "$ep" =~ ^[0-9a-f]{8}$ ]] || ep=ERR
+    fi
     irq58=$(awk '/DW-PCI-MSI-0000:01:00.0/ {s=0; for(i=2;i<=9;i++) s+=$i; print s; exit}' /proc/interrupts 2>/dev/null)
     to=$(dmesg 2>/dev/null | grep -c 'msgbuf_query_dcmd: Timeout')
-    sig=$(iw dev "$IF" link 2>/dev/null | awk '/signal:/{print $2}')
+    carrier=$(cat "/sys/class/net/$IF/carrier" 2>/dev/null || echo na)
+    sig=na
+    if [ "$ep" = 43e914e4 ] && [ "$carrier" = 1 ]; then
+        sig=$(iw dev "$IF" link 2>/dev/null | awk '/signal:/{print $2}')
+    fi
     nm=$(nmcli -t -f GENERAL.STATE dev show "$IF" 2>/dev/null | cut -d: -f2 | cut -d' ' -f1)
-    echo "S $ts ep=$ep rp=$rp irq58=${irq58:-0} to=${to:-0} sig=${sig:-na} nm=${nm:-?}"
+    echo "S $ts ep=$ep rp=$rp irq58=${irq58:-0} to=${to:-0} sig=${sig:-na} nm=${nm:-?} carrier=$carrier source=shell"
 }
 
 sample_regs() {
@@ -60,43 +85,89 @@ sample_regs() {
     echo "R $ts --- FSYS1 clocks ---"
     grep -E "sclk_phy_fsys1|aclk_fsys1_200|oscclk_phy_clkout" /sys/kernel/debug/clk/clk_summary 2>/dev/null \
         | awk -v ts="$ts" '{printf "R %s clk %s en=%s\n", ts, $1, $2}'
-    echo "R $ts --- pcie link ---"
-    for f in current_link_speed current_link_width power_state; do
-        echo "R $ts $f=$(cat /sys/bus/pci/devices/$EP/$f 2>/dev/null)"
-    done
+    # current_link_speed and current_link_width both read PCI_EXP_LNKSTA.
+    # Even a valid root ID may predate a failed endpoint read in this sample.
+    echo "R $ts PCI IDs rp=$1 ep=$2, downstream status reads skipped"
+}
+
+begin_log() {
+    local boot prior
+    read -r boot < /proc/sys/kernel/random/boot_id || return 1
+    if [[ -L "$LIVE" || ( -e "$LIVE" && ! -f "$LIVE" ) ]]; then
+        echo "采样日志路径异常，已保留现场" >&2
+        return 1
+    fi
+    if [[ -s "$LIVE" ]]; then
+        # The final samples before a hard hang can be the only evidence.
+        # Rotate under watch.lock and never overwrite an earlier recording.
+        prior="$DIR/previous-$(date -u +%Y%m%dT%H%M%SZ)-$BASHPID.log"
+        mv -n -- "$LIVE" "$prior" && [[ ! -e "$LIVE" ]] || return 1
+        echo "上一轮采样: $prior"
+    fi
+    echo "# watch start $(date '+%F %T') interval=${1}ms boot=$boot" > "$LIVE"
 }
 
 do_start() {
     local ival=${1:-250} dur=${2:-43200}
-    if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; then
-        echo "已在运行 PID $(cat "$PIDF")"; exit 0
+    local pid
+    if ! [[ "$ival" =~ ^[1-9][0-9]{2,4}$ && "$dur" =~ ^[1-9][0-9]{0,4}$ ]] ||
+        (( ival > 10000 || dur > 86400 )); then
+        echo '间隔须为 100..10000 ms，时长须为 1..86400 s' >&2
+        return 1
+    fi
+    if pid=$(watch_pid); then
+        echo "已在运行 PID $pid"
+        return
     fi
     # 采样间隔换算成秒的小数
     local sleep_s
     sleep_s=$(awk -v ms="$ival" 'BEGIN{printf "%.3f", ms/1000}')
     (
-        echo $$ > "$PIDF"
-        local prev_ep="" prev_ok=1 start now fails=0
-        start=$(date +%s)
-        echo "# watch start $(date '+%F %T') interval=${ival}ms" > "$LIVE"
+        exec 9>"$DIR/watch.lock"
+        flock -n 9 || exit 1
+        echo "$BASHPID" > "$PIDF"
+        local sampler_pid=''
+        trap 'if [ -n "$sampler_pid" ]; then kill "$sampler_pid" 2>/dev/null || :; wait "$sampler_pid" 2>/dev/null || :; fi; rm -f "$PIDF"' EXIT
+        trap 'exit 0' TERM INT
+        local prev_ep=unknown prev_rp=unknown prev_ok=1 start=$SECONDS
+        local fast=0 link=na carrier link_start=-1
+        begin_log "$ival" || exit 1
+        if [ -f "$SAMPLER" ] && command -v python3 >/dev/null; then
+            # Keep the PID, lock and incident handling in this process.
+            exec 8< <(exec 9>&-; exec python3 -IB "$SAMPLER" "$ival" "$dur")
+            sampler_pid=$!
+            fast=1
+        fi
         while :; do
-            now=$(date +%s)
-            [ $((now - start)) -ge "$dur" ] && { echo "# timeout" >> "$LIVE"; break; }
             local l
-            l=$(sample_once)
+            if [ "$fast" = 1 ] && ! IFS= read -r -u 8 l; then
+                exec 8<&-
+                wait "$sampler_pid" 2>/dev/null || :
+                sampler_pid=''
+                fast=0
+                if (( SECONDS - start < dur )); then
+                    echo "# helper stopped, using shell samples" >> "$LIVE"
+                fi
+            fi
+            if [ "$fast" = 0 ]; then
+                (( SECONDS - start >= dur )) && { echo "# timeout" >> "$LIVE"; break; }
+                l=$(sample_once)
+            fi
             echo "$l" >> "$LIVE"
-            local ep
-            ep=$(echo "$l" | sed -n 's/.*ep=\([^ ]*\).*/\1/p')
+            local ep rp
+            ep=${l#* ep=}
+            ep=${ep%% *}
+            rp=${l#* rp=}
+            rp=${rp%% *}
 
-            # 判定失联：从"非 ffffffff"变成"ffffffff"
-            if [ "$ep" = "ffffffff" ] && [ "$prev_ok" = "1" ]; then
+            if [ "$prev_ok" = 1 ] && { [ "$ep" = ffffffff ] || [ "$rp" = ffffffff ]; }; then
                 {
                     echo "===== ★ PCIe0 失联检测到 $(date '+%F %T.%3N') ====="
-                    echo "    上一帧 ep=$prev_ep  本帧 ep=$ep"
+                    echo "    上一组可读 ID ep=$prev_ep rp=$prev_rp  本帧 ep=$ep rp=$rp"
                     echo "    --- 最近 40 帧采样 ---"
                     tail -40 "$LIVE" | sed 's/^/    /'
                     echo "    --- 失联时全量寄存器/时钟快照 ---"
-                    sample_regs | sed 's/^/    /'
+                    sample_regs "$rp" "$ep" | sed 's/^/    /'
                     echo "    --- dmesg 最后 60 行 ---"
                     dmesg | tail -60 | sed 's/^/    /'
                     echo "    --- 当前在跑的进程（看谁在调 regulator/clk）---"
@@ -106,39 +177,66 @@ do_start() {
                     echo "===== 抓现场结束 ====="
                 } >> "$EVT" 2>&1
                 prev_ok=0
-                fails=$((fails+1))
             fi
-            # 恢复检测
-            if [ "$ep" != "ffffffff" ] && [ "$prev_ok" = "0" ]; then
-                echo "# 恢复到 ep=$ep $(date '+%F %T')" >> "$EVT"
+            if [ "$ep" = 43e914e4 ] && [ "$rp" = a574144d ]; then
+                if [ "$prev_ok" = 0 ]; then
+                    echo "# ID 恢复 ep=$ep rp=$rp $(date '+%F %T')" >> "$EVT"
+                fi
                 prev_ok=1
+                prev_ep=$ep
+                prev_rp=$rp
             fi
-            [ "$ep" != "ffffffff" ] && prev_ep=$ep
-            sleep "$sleep_s"
+            if [[ "$l" =~ " carrier="([01])" " ]]; then
+                carrier=${BASH_REMATCH[1]}
+                if [ "$link" = 1 ] && [ "$carrier" = 0 ]; then
+                    link_start=$SECONDS
+                    echo "# carrier-down $l" >> "$LIVE"
+                elif [ "$link" = 0 ] && [ "$carrier" = 1 ] && (( link_start >= start )); then
+                    echo "# carrier-up elapsed=$((SECONDS - link_start))s $l" >> "$LIVE"
+                fi
+                link=$carrier
+            fi
+            if [ "$fast" = 0 ]; then
+                sleep "$sleep_s"
+            fi
         done
-        rm -f "$PIDF"
     ) &
     sleep 1
-    echo "已启动 PID $(cat "$PIDF" 2>/dev/null)"
+    if ! pid=$(watch_pid); then
+        echo "Wi-Fi 观察进程启动失败" >&2
+        return 1
+    fi
+    echo "已启动 PID $pid"
     echo "  实时日志: $LIVE"
     echo "  现场记录: $EVT"
 }
 
+latest_event() {
+    local f latest=''
+    for f in "$DIR"/event-*.log; do
+        if [[ -f "$f" && ! -L "$f" && "$f" -nt "$latest" ]]; then
+            latest=$f
+        fi
+    done
+    printf '%s\n' "$latest"
+}
+
 do_status() {
-    if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; then
-        echo "运行中 PID $(cat "$PIDF")"
+    local pid
+    if pid=$(watch_pid); then
+        echo "运行中 PID $pid"
         echo "  采样帧数: $(grep -c '^S ' "$LIVE" 2>/dev/null)"
         echo "  最近 3 帧:"; tail -3 "$LIVE" 2>/dev/null | sed 's/^/    /'
-        echo "  现场文件: $(ls -t $DIR/event-*.log 2>/dev/null | head -1)"
+        echo "  现场文件: $(latest_event)"
     else
         echo "未运行"
     fi
 }
 
 do_stop() {
-    if [ -f "$PIDF" ]; then
-        kill "$(cat "$PIDF")" 2>/dev/null && echo "已停止 PID $(cat "$PIDF")"
-        rm -f "$PIDF"
+    local pid
+    if pid=$(watch_pid); then
+        kill "$pid" && echo "已请求停止 PID $pid"
     else
         echo "未运行"
     fi
@@ -146,7 +244,7 @@ do_stop() {
 
 do_report() {
     local f
-    f=$(ls -t $DIR/event-*.log 2>/dev/null | head -1)
+    f=$(latest_event)
     if [ -n "$f" ]; then
         echo "=== 最近一次失联现场: $f ==="
         cat "$f"

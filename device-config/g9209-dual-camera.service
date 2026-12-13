@@ -1,0 +1,14 @@
+[Unit]
+Description=SM-G9209 dual camera modules
+After=systemd-modules-load.service systemd-udev-trigger.service
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecCondition=/usr/bin/python3 -B /opt/g9209-camera/kernel/bin/load-camera-modules.py compatible
+ExecStart=/usr/bin/python3 -B /opt/g9209-camera/kernel/bin/load-camera-modules.py start
+ExecStop=/usr/bin/python3 -B /opt/g9209-camera/kernel/bin/load-camera-modules.py stop
+
+[Install]
+WantedBy=multi-user.target

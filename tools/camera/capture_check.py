@@ -2,6 +2,7 @@
 """Check the staged SM-G9209 cam and SoftISP. No streaming unless --frames is set."""
 
 import argparse
+import base64
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -21,7 +22,7 @@ from receiver_status import counters
 
 MODELS = {"front": ("s5k4e6", "0", "90"), "rear": ("s5k2p2", "1", "270")}
 SIZES = {"front": {"preview": (1300, 980), "1080p": (1920, 1080), "full": (2604, 1960)},
-         "rear": {"preview": (1920, 1080), "full": (5324, 3000)}}
+         "rear": {"preview": (1920, 1080), "full": (5324, 2984)}}
 # HTS, VTS and pixel rate in MHz. Use the active sensor mode, not the RGB crop.
 TIMING = {("front", "preview"): (5650, 1060, 180), ("front", "full"): (2920, 2040, 180),
           ("front", "1080p"): (2920, 2040, 180),
@@ -288,7 +289,43 @@ def export_chart(fd, path):
     return digest.hexdigest()
 
 
-def check(prefix, side, mode, camera, count, controls=None, expected_ccm=None, black=64, chart=None):
+def export_jpeg(fd, output, size, side):
+    """Write an oriented JPEG with the sRGB profile used by the pipeline."""
+    try:
+        import gi
+        gi.require_version("GdkPixbuf", "2.0")
+        from gi.repository import GdkPixbuf, GLib
+    except (ImportError, ValueError) as err:
+        raise ValueError("JPEG export requires the GdkPixbuf Python bindings") from err
+
+    profile = Path("/usr/share/color/icc/colord/sRGB.icc").read_bytes()
+    require(len(profile) >= 128 and profile[16:20] == b"RGB " and profile[36:40] == b"acsp",
+            "the installed sRGB ICC profile is invalid")
+    encoded_icc = base64.b64encode(profile).decode("ascii")
+    rotation = (GdkPixbuf.PixbufRotation.COUNTERCLOCKWISE if side == "front"
+                else GdkPixbuf.PixbufRotation.CLOCKWISE)
+    with tempfile.NamedTemporaryFile(dir=output.parent, prefix=".g9209-jpeg-") as temp:
+        try:
+            image = GdkPixbuf.Pixbuf.new_from_file(f"/proc/self/fd/{fd}")
+            require((image.get_width(), image.get_height()) == size, "unexpected PPM size")
+            oriented = image.rotate_simple(rotation)
+            del image
+            require(oriented.savev(temp.name, "jpeg", ["quality", "icc-profile"], ["95", encoded_icc]),
+                    "JPEG encoding failed")
+            del oriented
+            decoded = GdkPixbuf.Pixbuf.new_from_file(temp.name)
+            actual = (decoded.get_width(), decoded.get_height())
+            require(actual == size[::-1] and decoded.get_option("icc-profile") == encoded_icc,
+                    "JPEG dimensions or embedded sRGB profile did not survive encoding")
+            report = {"size": list(actual), "iccProfile": "sRGB", "bytes": Path(temp.name).stat().st_size}
+        except GLib.Error as err:
+            raise ValueError(f"JPEG export failed: {err.message}") from err
+        os.link(temp.name, output)
+    return report
+
+
+def check(prefix, side, mode, camera, count, controls=None, expected_ccm=None, black=64,
+          chart=None, jpeg=None):
     if chart is not None:
         require(side == "front" and count >= 8 and controls and
                 {"ExposureTime", "AnalogueGain", "ColourGains"} <= controls.keys() and
@@ -296,6 +333,9 @@ def check(prefix, side, mode, camera, count, controls=None, expected_ccm=None, b
                 "chart export requires a front capture with fixed exposure, gain and WB")
         require(chart.suffix == ".ppm" and chart.parent.is_dir() and not os.path.lexists(chart),
                 "chart export needs a new .ppm file in an existing directory")
+    if jpeg is not None:
+        require(count >= 2 and jpeg.suffix.lower() in (".jpeg", ".jpg") and jpeg.parent.is_dir()
+                and not os.path.lexists(jpeg), "JPEG export needs capture frames and a new .jpg file")
     target(side, False)
     size = SIZES[side][mode]
     role = "still" if mode == "full" else "viewfinder"
@@ -339,6 +379,8 @@ def check(prefix, side, mode, camera, count, controls=None, expected_ccm=None, b
                         "receiver changed during focus readback")
             if chart is not None:
                 report["chartSha256"] = export_chart(fd, chart)
+            if jpeg is not None:
+                report["jpeg"] = export_jpeg(fd, jpeg, size, side)
     return report
 
 
@@ -356,7 +398,9 @@ def main():
     parser.add_argument("--af-once", action="store_true", help="trigger one rear preview AF scan, 110 to 120 frames")
     parser.add_argument("--expect-front-ccm", type=Path, help="verify an explicitly staged front fit report")
     parser.add_argument("--expect-black", type=int, default=64, help="expected RAW10 pedestal, default 64")
-    parser.add_argument("--chart-ppm", type=Path, help="save one front chart to a new private .ppm after checks")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--chart-ppm", type=Path, help="save one front chart to a new private .ppm after checks")
+    output.add_argument("--jpeg", type=Path, help="save the last frame as an oriented, sRGB-tagged JPEG")
     args = parser.parse_args()
     if args.frames and not 2 <= args.frames <= 120:
         parser.error("--frames must be 0 or 2 to 120")
@@ -372,7 +416,7 @@ def main():
         controls = settings(args.side, args.mode, args.frames, args.mains, args.exposure_us,
                             args.gain, args.wb, args.ev, args.af_once)
         report = check(Path(__file__).resolve().parents[1], args.side, args.mode,
-                       args.camera, args.frames, controls, expected, args.expect_black, args.chart_ppm)
+                       args.camera, args.frames, controls, expected, args.expect_black, args.chart_ppm, args.jpeg)
         print(json.dumps(report, ensure_ascii=False, allow_nan=False))
     except (OSError, ValueError, TypeError, subprocess.TimeoutExpired) as err:
         parser.exit(1, f"Capture check stopped: {err}\n")

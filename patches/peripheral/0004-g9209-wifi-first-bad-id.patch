@@ -1,0 +1,107 @@
+diff --git a/drivers/pci/controller/dwc/pci-exynos7420.c b/drivers/pci/controller/dwc/pci-exynos7420.c
+index 2976774..cb647c2 100644
+--- a/drivers/pci/controller/dwc/pci-exynos7420.c
++++ b/drivers/pci/controller/dwc/pci-exynos7420.c
+@@ -23,6 +23,7 @@
+  * pci-exynos7420_cal.c) and from the zenlte mainline 6.6 port.
+  */
+ 
++#include <linux/bitops.h>
+ #include <linux/clk.h>
+ #include <linux/delay.h>
+ #include <linux/gpio/consumer.h>
+@@ -56,6 +57,7 @@
+ #define EXYNOS7420_PCIE_APP_REQ_EXIT_L1_MODE	0x0f4
+ #define EXYNOS7420_PCIE_ELBI_SLV_AWMISC		0x11c
+ #define EXYNOS7420_PCIE_ELBI_SLV_ARMISC		0x120
++#define EXYNOS7420_WIFI_DSTATE			0x088
+ #define EXYNOS7420_PCIE_ELBI_SLV_DBI_ENABLE	BIT(21)
+ 
+ /* PHY PCS/PMA reset registers, accessed through the ELBI window */
+@@ -165,6 +167,7 @@ static const struct clk_bulk_data exynos7420_pcie_clk_list[] = {
+  * @gates_base: CMU_FSYS1 gate registers
+  * @perst_gpio: PERST# (active low)
+  * @wl_en_gpio: WL_REG_ON / WLAN_EN
++ * @wifi_loss_seen: bit 0 latches the first failed Wi-Fi root ID read
+  * @dbi_lock: serializes the DBI access dance
+  * @skip_phy_sysreg: board workaround, do not touch the SYSREG block
+  * @skip_phy_pcs: board workaround, do not touch the PHY PCS register
+@@ -188,6 +191,7 @@ struct exynos7420_pcie {
+ 	 */
+ 	struct clk_bulk_data *clks;
+ 	int num_clks;
++	unsigned long wifi_loss_seen;
+ 	raw_spinlock_t dbi_lock;
+ 	u32 ch_num;
+ 	bool deferred_poweron;
+@@ -257,6 +261,60 @@ static void exynos7420_pcie_write_dbi(struct dw_pcie *pci, void __iomem *base,
+ 	raw_spin_unlock_irqrestore(&ep->dbi_lock, flags);
+ }
+ 
++/*
++ * A root ID of all ones can occur with L0 still reported and with no
++ * further interrupts. Record the first occurrence without touching the
++ * endpoint, repeating the DBI transaction, or acknowledging a status bit.
++ * Access only the sideband resources already owned by this driver.
++ */
++static void exynos7420_wifi_first_bad_id(struct exynos7420_pcie *ep)
++{
++	void __iomem *g = ep->gates_base;
++	void __iomem *elbi = ep->elbi_base;
++	u32 pmu, qch, ac, pc, s11, s12, s13;
++	u32 special, mask, pulse, level, link, state;
++
++	if (ep->ch_num != 1 || test_and_set_bit(0, &ep->wifi_loss_seen))
++		return;
++
++	if (!g || !ep->cmu_base || !ep->pmu_base) {
++		dev_warn(ep->pci.dev, "Wi-Fi root ID all ones, no clock snapshot\n");
++		return;
++	}
++
++	pmu = readl(ep->pmu_base);
++	qch = readl(ep->cmu_base);
++	ac = readl(g + EXYNOS7420_FSYS1_ENABLE_ACLK);
++	pc = readl(g + EXYNOS7420_FSYS1_ENABLE_PCLK);
++	s11 = readl(g + EXYNOS7420_FSYS1_ENABLE_SCLK11);
++	s12 = readl(g + EXYNOS7420_FSYS1_ENABLE_SCLK12);
++	s13 = readl(g + EXYNOS7420_FSYS1_ENABLE_SCLK13);
++
++	if (pmu == U32_MAX || qch == U32_MAX ||
++	    !(pmu & EXYNOS7420_PCIE_PMU_PHY_CONTROL) ||
++	    !(qch & EXYNOS7420_PCIE_QCH_FORCE_ON) ||
++	    (~ac & EXYNOS7420_FSYS1_PCIE_ACLK_GATES) ||
++	    (~pc & EXYNOS7420_FSYS1_PCIE_PCLK_GATES) ||
++	    (~s11 & EXYNOS7420_FSYS1_PCIE_SCLK11_GATES) ||
++	    (~s12 & EXYNOS7420_FSYS1_PCIE_SCLK12_GATES) ||
++	    (~s13 & EXYNOS7420_FSYS1_PCIE_SCLK13_GATES))
++		goto clocks;
++
++	special = readl(elbi + EXYNOS7420_PCIE_IRQ_SPECIAL);
++	mask = readl(elbi + EXYNOS7420_PCIE_IRQ_EN_SPECIAL);
++	pulse = readl(elbi + EXYNOS7420_PCIE_IRQ_PULSE);
++	level = readl(elbi + EXYNOS7420_PCIE_IRQ_LEVEL);
++	link = readl(elbi + EXYNOS7420_PCIE_ELBI_RDLH_LINKUP);
++	state = readl(elbi + EXYNOS7420_WIFI_DSTATE);
++	dev_warn(ep->pci.dev,
++		 "Wi-Fi loss ELBI special=%#x en_special=%#x pulse=%#x level=%#x link=%#x dstate=%#x\n",
++		 special, mask, pulse, level, link, state);
++clocks:
++	dev_warn(ep->pci.dev,
++		 "Wi-Fi root ID all ones pmu=%#x qch=%#x ac=%#x pc=%#x sclk=%#x/%#x/%#x\n",
++		 pmu, qch, ac, pc, s11, s12, s13);
++}
++
+ static int exynos7420_pcie_rd_own_conf(struct pci_bus *bus, unsigned int devfn,
+ 				       int where, int size, u32 *val)
+ {
+@@ -266,6 +324,9 @@ static int exynos7420_pcie_rd_own_conf(struct pci_bus *bus, unsigned int devfn,
+ 		return PCIBIOS_DEVICE_NOT_FOUND;
+ 
+ 	*val = dw_pcie_read_dbi(pci, where, size);
++	if (unlikely(*val == U32_MAX && devfn == 0 &&
++		     where == PCI_VENDOR_ID && size == sizeof(*val)))
++		exynos7420_wifi_first_bad_id(to_exynos7420_pcie(pci));
+ 
+ 	return PCIBIOS_SUCCESSFUL;
+ }

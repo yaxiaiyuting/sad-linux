@@ -51,6 +51,16 @@ def test_flat(patches, root):
     test_phase(order, dark)
     res = calibrate.flat_field(dark, flat, rotated)
     assert res["bayerAssumed"] == order and len(res["cells"]) == 63
+    w, h = dark["size"]
+    first_y = {1304: 0, 2608: 0, 2664: 2, 5328: 14}[w]
+    assert res["cells"][0]["xy"] == [0, first_y]
+    assert res["cells"][-1]["xy"] == [w - 48, h - 48 - first_y]
+    assert res["cells"][31]["xy"][1] == (h - 48) // 2 & ~1
+    if first_y:
+        legacy = deepcopy((dark, flat, rotated))
+        for item in legacy:
+            item["flat48"][0]["xy"][1] = 0
+        reject(lambda: calibrate.flat_field(*legacy))
     assert max(abs(v + 1) for v in res["cornerGreenEV"]) < .005
     assert abs(res["maxAbsColourEV"] - .25) < .01 and .07 < res["maxPassDifferenceEV"] < .09
     for i in (0, 8, 62, 54):

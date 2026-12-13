@@ -1,0 +1,25 @@
+#!/bin/sh
+# GTK 4.18 on SM-G9209. Keep the GL renderer, composite the viewfinder
+# inside the app, and leave all other Wayland clients' settings alone.
+if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    export GDK_DISABLE="${GDK_DISABLE:+$GDK_DISABLE:}offload:vulkan"
+    if [ "${GSK_RENDERER:-}" = gl ]; then
+        unset GSK_RENDERER
+    fi
+    # Only this launcher selects the formatter. Its default registry rank is zero.
+    plugins=/opt/g9209-camera/lib/gstreamer-1.0
+    if [ -r "$plugins/libgstg9209jpeg.so" ] &&
+       [ -r /usr/lib/aarch64-linux-gnu/gstreamer-1.0/libgstjpegformat.so ]; then
+        previous=${GST_PLUGIN_PATH_1_0-${GST_PLUGIN_PATH:-}}
+        export GST_PLUGIN_PATH_1_0="$plugins${previous:+:$previous}"
+        export GST_PLUGIN_FEATURE_RANK="${GST_PLUGIN_FEATURE_RANK:+$GST_PLUGIN_FEATURE_RANK,}g9209jpeg:257"
+    fi
+    # With an empty registry Gst.init scans all plugins. Finish that scan
+    # before GTK starts handling actions. Reuse the normal desktop cache.
+    registry=${GST_REGISTRY_1_0:-${GST_REGISTRY:-${XDG_CACHE_HOME:-$HOME/.cache}/gstreamer-1.0/registry.aarch64.bin}}
+    if [ ! -s "$registry" ] && [ -x /usr/bin/timeout ]; then
+        /usr/bin/timeout -k 1 5 /usr/bin/env -u DISPLAY /usr/bin/python3 -IB -c \
+            'import gi; gi.require_version("Gst","1.0"); from gi.repository import Gst; Gst.init(None)' || :
+    fi
+fi
+exec /usr/bin/snapshot "$@"

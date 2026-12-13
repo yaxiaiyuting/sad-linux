@@ -104,12 +104,24 @@ static void exercise(const std::string &directory, const std::string &model, Pix
 	auto stats = std::make_unique<SwStatsCpu>();
 	SwStatsCpu *statsSource = stats.get();
 	stats->enableFocusStats(rear);
-	DebayerCpu cpu(std::move(stats));
+#ifdef G9209_PARALLEL_PREVIEW
+	DebayerCpu cpu(std::move(stats), rear, true);
+#else
+	DebayerCpu cpu(std::move(stats), rear);
+#endif
 	StreamConfiguration input, output;
 	input.pixelFormat = formats::SGRBG10;
 	input.size = inputSize;
 	input.stride = inputSize.width * 2;
 	input.frameSize = input.stride * inputSize.height;
+	if (rear && rawMode == inputSize) {
+		auto limits = cpu.sizes(input.pixelFormat, inputSize);
+		assert(limits.max == (full ? Size(5324, 2984) : Size(2660, 1496)));
+		assert(!limits.contains(Size(limits.max.width, limits.max.height + 2)));
+		assert(cpu.sizes(formats::SRGGB10, inputSize).max.height == inputSize.height);
+		DebayerCpu other(std::make_unique<SwStatsCpu>());
+		assert(other.sizes(input.pixelFormat, inputSize).max.height == inputSize.height);
+	}
 	output.pixelFormat = format;
 	output.size = outputSize;
 	std::tie(output.stride, output.frameSize) = cpu.strideAndFrameSize(format, output.size);
@@ -446,8 +458,8 @@ static void exercise(const std::string &directory, const std::string &model, Pix
 			assert(updates == (cycle + 1) * burst && !changes);
 			ipa->stop();
 		}
-		std::printf("%s IPA proxy and worker: 4 restarts x 4 alternating WB requests passed\n",
-			    model.c_str());
+		std::printf("%s %ux%u IPA proxy and worker: 4 starts x 4 alternating WB requests passed\n",
+			    model.c_str(), outputSize.width, outputSize.height);
 		return;
 	}
 	if (black != 64) {
@@ -529,6 +541,18 @@ static void exercise(const std::string &directory, const std::string &model, Pix
 		assert(cpp == 4 && outputSize.width % 4 == 0 && outputSize.height % 4 == 0);
 		auto raw = static_cast<uint16_t *>(src.ptr);
 		std::fill(raw, raw + input.frameSize / 2, uint16_t{ 236 });
+		/* At maximum size this poisons rows 0..12 or row 0. At smaller
+		 * sizes it also catches a change to the centred crop. Leave only
+		 * the output window and one interpolation neighbour on each side.
+		 */
+		if (rear && inputSize == rawMode) {
+			unsigned int y = full ? 14 : outputSize.height == 1496 ? 2 :
+					 (inputSize.height - outputSize.height) / 2;
+			assert(y > 0 && y + outputSize.height < inputSize.height);
+			std::fill_n(raw, (y - 1) * inputSize.width, uint16_t{ 1023 });
+			std::fill(raw + (y + outputSize.height + 1) * inputSize.width,
+				  raw + input.frameSize / 2, uint16_t{ 1023 });
+		}
 		std::memset(dst.ptr, 0xa5, dst.size);
 		ipa->queueRequest(0, ControlList(controls::controls));
 		cpu.process(0, &in, &out, *params);
@@ -555,6 +579,7 @@ static void exercise(const std::string &directory, const std::string &model, Pix
 		ipa->stop();
 		return;
 	}
+	int brightExposure = 0;
 	for (unsigned int frame = 0; frame < 5; ++frame) {
 		auto raw = static_cast<uint16_t *>(src.ptr);
 		for (unsigned y = 0; y < 96; ++y)
@@ -588,10 +613,17 @@ static void exercise(const std::string &directory, const std::string &model, Pix
 		ipa->processStats(frame, 0, applied);
 		if (frame == 0)
 			assert(nextExposure == 256 && nextGain == 32);
-		if (frame == 3)
+		if (frame == 3) {
 			assert(nextExposure < 256);
-		if (frame == 4)
-			assert(nextExposure > 256);
+			brightExposure = nextExposure;
+		}
+		if (frame == 4) {
+			if (rear)
+				assert(nextExposure > 256);
+			else
+				// One black frame after clipping must not double the shutter.
+				assert(std::abs(std::log2(double(nextExposure) / brightExposure)) < 0.18);
+		}
 	}
 	assert(updates == 5 && !changes);
 
@@ -776,14 +808,50 @@ static void exercise(const std::string &directory, const std::string &model, Pix
 			assert(low >= 113 && high <= 122 && high - low <= 2);
 			assert((light * maxLines < 0.18 * 959 * 0.955) == (nextGain > 32));
 		}
+		if (!rear) {
+			// A control can latch a frame earlier than its recorded metadata.
+			// Alternate two and three frames in flight under a steady light.
+			for (int delay : { 2, 3 }) {
+				ipa->queueRequest(seq, hold);
+				render();
+				ControlList release(controls::controls);
+				release.set(controls::AeEnable, true);
+				ipa->queueRequest(seq, release);
+				std::array<int, 3> pipeline{ 180, 256, 380 };
+				int low = 1024, high = 0;
+				for (int i = 0; i < 80; ++i) {
+					int index = i % delay;
+					int actual = pipeline[(index + 1) % delay];
+					applied.set(exp, pipeline[index]);
+					applied.set(gain, 32);
+					int v = std::min(1023L, std::lround(64 + 173.0 * actual / 256));
+					fill({}, { v, v, v }, 0);
+					if (!i)
+						render();
+					else
+						frame();
+					assert(nextGain == 32);
+					pipeline[index] = nextExposure;
+					if (i >= 40) {
+						low = std::min(low, nextExposure);
+						high = std::max(high, nextExposure);
+					}
+				}
+				std::printf("Front AE %d-frame pipeline, one-frame mismatch: %d..%d lines\n",
+					    delay, low, high);
+				assert(low >= 245 && high <= 267 && high - low <= 2);
+			}
+		}
 		applied.set(exp, 256);
 		applied.set(gain, 32);
 		// A 6% bright patch should protect highlights. A single glint should not.
 		fill({ 1023, 220, 150 }, { 160, 160, 160 }, 4);
-		frame();
+		for (int i = 0; i < (rear ? 1 : 12); ++i)
+			frame();
 		assert(nextExposure < 256);
 		fill({ 1023, 220, 150 }, { 160, 160, 160 }, 1);
-		frame();
+		for (int i = 0; i < (rear ? 1 : 12); ++i)
+			frame();
 		assert(nextExposure > 256);
 		ControlList autoWb(controls::controls);
 		autoWb.set(controls::AwbEnable, true);
@@ -838,6 +906,11 @@ static void exercise(const std::string &directory, const std::string &model, Pix
 			ControlList req(controls::controls);
 			req.set(controls::AwbEnable, false);
 			req.set(controls::ColourGains, { 1.0f, 1.0f });
+			// Explicit EV changes discard history so each delayed statistic
+			// can still be checked independently against its own request.
+			if (!rear)
+				req.set(controls::ExposureValue, value == 64 ? -0.25f :
+								 value == 1023 ? 0.25f : 0.0f);
 			ipa->queueRequest(seq, req);
 			ipa->computeParams(seq);
 			cpu.process(seq++, &in, &out, *params);
@@ -877,13 +950,18 @@ int main(int argc, char **argv)
 		exercise(argv[1], model, formats::BGR888, { 132, 96 }, { 128, 96 }, {}, 64, true);
 		exercise(argv[2], model, formats::BGR888, { 132, 96 }, { 128, 96 }, {}, 67);
 	}
+#ifdef G9209_PARALLEL_PREVIEW
+	/* Drain queued frames on the ISP thread before releasing DMA buffers. */
+	exercise(argv[1], "s5k4e6", formats::BGR888, { 2608, 1960 }, { 1920, 1080 }, {}, 64, true);
+	exercise(argv[1], "s5k2p2", formats::BGR888, { 2664, 1500 }, { 1920, 1080 }, {}, 64, true);
+#endif
 	exercise(argv[1], "s5k4e6", formats::ABGR8888, { 2608, 1960 }, { 1920, 1080 });
 	exercise(argv[1], "s5k2p2", formats::ABGR8888, { 2664, 1500 }, { 1920, 1080 });
 	exercise(argv[1], "s5k2p2", formats::ABGR8888, { 2664, 1500 }, { 640, 480 });
 	exercise(argv[1], "s5k4e6", formats::ABGR8888, { 1304, 980 }, { 1300, 980 });
 	exercise(argv[1], "s5k4e6", formats::ABGR8888, { 2608, 1960 }, { 2604, 1960 });
-	exercise(argv[1], "s5k2p2", formats::ABGR8888, { 2664, 1500 }, { 2660, 1500 });
-	exercise(argv[1], "s5k2p2", formats::ABGR8888, { 5328, 3000 }, { 5324, 3000 });
+	exercise(argv[1], "s5k2p2", formats::ABGR8888, { 2664, 1500 }, { 2660, 1496 });
+	exercise(argv[1], "s5k2p2", formats::ABGR8888, { 5328, 3000 }, { 5324, 2984 });
 	for (const char *model : { "s5k4e6", "s5k2p2" })
 		for (PixelFormat format : { formats::RGB888, formats::BGR888,
 					    formats::XRGB8888, formats::XBGR8888,

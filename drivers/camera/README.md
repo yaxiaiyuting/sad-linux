@@ -1,15 +1,24 @@
 # SM-G9209 前后摄适配与验收
 
-更新于 2026-12-11。适用设备为 Galaxy S6 SM-G9209，板级内核为 `7.4.0-rc5-dirty-camera`。本目录的后摄驱动与新版接收器、libcamera 都是候选版本，尚未在手机上整体部署。前摄基线构建与 GNOME 配置见 [src/README.md](../../src/README.md#sm-g9209-前后摄与-gnome-相机)。
+2026-12-13 09:48 UTC 当前为 #17，已部署前摄自动曝光稳定补丁。[真机交接、实测边界和回退](../../docs/SM-G9209-后摄性能与外设网络复查-20261212.md#前摄曝光与实机交接) · [现用 98 项清单](../../src/linux-7.4-rc5-g9209-camera-build/wifi-diagnostic-20261213-0641/front-ae/phone.sha256)
+
+更新于 2026-12-13。适用设备为 Galaxy S6 SM-G9209，板级内核为 `7.4.0-rc5-dirty-camera`。#16 已在真机完成前后摄 RAW10、libcamera 和 GNOME Snapshot 测试。桌面卡顿的复现、修复和剩余问题见 [Wayland 真机验收](#wayland-真机验收)。前摄基线构建与 GNOME 配置见 [src/README.md](../../src/README.md#sm-g9209-前后摄与-gnome-相机)。
+
+12 月 13 日 00:06 UTC，双摄 1080p 在 PipeWire 均接近 30 帧/秒。只将两个相机节点的空闲挂起时间缩短到 250 毫秒。快速取消再重开后摄的 8 轮无界面测试均未额外重载固件。独立 Wayland 通过两轮，真实桌面流畅度、退出时出现过一次的崩溃及拍照停顿仍需复查。[分组实测](../../docs/SM-G9209-后摄性能与外设网络复查-20261212.md#快速取消后再次打开后摄) · [策略与回退](../../docs/SM-G9209-后摄性能与外设网络复查-20261212.md#12-月-13-日验收与回退)
+
+12 月 12 日 12:29 UTC 更新了 #16 的后摄软件 ISP。1080p 原始采样周期仍约 33.3 ms，后摄直连预览从 14.0–14.2 提升到 22.2–22.4 帧/秒。实机通过 PipeWire 交替开流和方向、ICC 检查，更新后真实屏幕的切换流畅度待复核。[实测、网络状态与回退](../../docs/SM-G9209-后摄性能与外设网络复查-20261212.md)
+
+18:29 UTC 后，后摄软件 ISP 会跳过实测异常行。全尺寸 RGB 改为 5324×2984，1080p 仍用原居中取景。18:46 UTC 同步了暗角采样位置。[暗场对照及验收](../../docs/SM-G9209-后摄性能与外设网络复查-20261212.md#后摄成片边缘与快速切换)
 
 ## 实机证据与当前阻碍
 
 | 项目 | 已验证 | 尚待验证 |
 | --- | --- | --- |
-| 前摄 S5K4E6 | 旧版 V4L2 在 1304×980、2608×1960 各取 5 帧 RAW10。低曝光、增益 1× 的四相中位数均为 64 | 新 Bayer 顺序、方向、明暗场色彩、全分辨率成片 |
-| 前摄桌面 | 旧版 libcamera 在 1300×980 RGB888 约 30 fps。GNOME Snapshot 48.0.1 通过 PipeWire 协商到 1920×1080 RGBA、30/1，记录到实际帧处理 | 新版首帧、前后切换、画面方向、文件保存及重新打开 |
-| 后摄 S5K2P2 | 独立探针读出 2102:f001，73C2 SRAM CRC32 正确，启动签名 73c2:10b0。2664×1500 的帧计数 ff → 05 → 0d，5328×3000 为 ff → 03 → 07 | RAM 中完整 RAW10 帧、预览、16 MP 拍摄、AK7345 合焦、Rumba 防抖效果 |
-| 色彩与调焦 | 新签名版 ARM64 SoftISP 通过实际 IPA 代理处理 2,386 帧合成 RAW10（前摄 1,074，后摄 1,312）。覆盖 6 种 RGB 排列、7 组实际尺寸、4 档亮度、50/60 Hz 频闪、两种光源、24 色块、反复停启和模拟对焦 | 灰卡、色卡、白炽灯和日光下的实拍偏差，镜头阴影及个体差异 |
+| 前摄 S5K4E6 | 两档红蓝实拍均为 GRBG。遮挡下的四个相位中位数为 64、65、64、64。修正后二进制以 BA10 出帧，SoftISP 通过 1300×980、1920×1080、2604×1960。同步两组曝光和增益后，六组中央绿色中位数相差至多 1 级 | 受控光照下的白平衡、镜头阴影与色卡校准 |
+| 桌面 | Snapshot 48.0.1 在手机中文 GNOME Wayland 连续切换、加载中切回、再次拍照。两路均为 1920×1080 RGBA、全范围 sRGB。实测 JPEG 方向前 8、后 6。专用 JPEG 插件已在两路照片中嵌入 sRGB ICC | 现场持机观感、冷启动、偶发的 Panfrost 作业错误。远程启动时需确认窗口已激活 |
+| 后摄 S5K2P2 | CSIS0 为 0x9000000d，4 组 CSI 帧起止无错误。2664×1500 和 5328×3000 通过 RAW10 DMA。libcamera 输出 1920×1080 和 5324×2984，停流状态均为 0 | 硬件遮光与 Bayer 实拍复核、自动对焦的成片效果和光学防抖 |
+| 对焦与防抖 | AK7345 实机回读 16、32、0。两次后摄自动对焦均在第 75 帧报告合焦，位置指令均为 304。Rumba 伺服启动和停机均有应答，停机回读空闲 | 可重复目标下的合焦精度和防抖位移 |
+| 色彩 | 实际签名 ARM64 IPA 与 sRGB SPA 覆盖两颗传感器的 GRBG 处理、六种 RGB 排列、亮度和频闪。24 张合成 JPEG 检查通过 | 日光与暖光下的逐机白平衡、颜色矩阵和实际 ΔE00 |
 
 **恢复优先。** 12 月 11 日 00:55 UTC 左右，首次后摄 DMA 实验期间 SSH 超时，随后 Wi-Fi、USB 网卡及串口均未恢复响应。旧探针曾一起操作 TOP05、CSIS0、FLITE0 和 SYSMMU。日志没有保留最后执行到的寄存器，故障点未确定。禁止原样重跑该探针。
 
@@ -25,7 +34,13 @@
 
 16:20 UTC 批量补读摄像头时钟寄存器时设备失去响应。脚本未能返回首行，具体偏移未定位。主机随后记录 USB CDC 发送超时。用户重启后仍是 #15，BOOT 散列一致，pstore 中未增加本次故障记录。后续应通过驱动按电源、时钟、CSIS、FLITE 和 SYSMMU 分步核对，避免用 `/dev/mem` 批量读取摄像头时钟或下游寄存器。
 
-设备恢复后先核对机型和内核，读取上次启动的证据，再安排分步试验。主机确认 `1209:9210`、`G9209UFSUSB` 和 CDC 网卡，核对 `192.168.42.2` 路由后，从 `192.168.42.1` 建立 USB SSH。项目根目录的 `tools/camera/recovery-status.sh` 支持原始 DEFLATE pstore 和 ECC 尾注，也会查 systemd-pstore 与最多六次启动日志。没有记录不能排除掉电、总线访问或内核异常。也可以在手机上分别执行以下命令。
+21:05 UTC 转为连接 `192.168.5.34` 的 Wi-Fi SSH，主机使用已存的主机密钥。#16 的 BOOT SHA-256 为 `699eb8d64f580c9b139915e8bab2eb9f691b8204cc08c7144090e39aa0c5287f`。本轮在继续运行的同一 boot ID 上完成测试。所有图像留在手机的临时目录或内存，留档包含帧与颜色统计。日志在 [21:05 实机记录](../../src/linux-7.4-rc5-g9209-camera-build/camera-wifi-20261211-2105/)。
+
+[后摄 CSIS 版本补丁](../../patches/camera/0005-g9209-csis-port-versions.patch) 分别核对 CSIS0 的 `0x9000000d` 和 CSIS1 的 `0x9000100d`。厂版使用同一套 v3.4 驱动控制两个端口，配置、复位、时钟和 D-PHY 寄存器布局一致。CSIS0 的版本校验通过后，FLITE0 空闲，SYSMMU 版本为 `0x60020014`，控制和状态为 `0x3`、`0x1`。接收包检查通过后才试 DMA。[厂版 v3.4 驱动](https://github.com/TeamNexus/android_kernel_samsung_exynos7420/blob/842f9428f951d69aaeac7b2c469afaa1bda81e6f/drivers/media/platform/exynos/fimc-is2/sensor/csi/fimc-is-hw-csi-v3_4.c)
+
+后摄预览取到 5 张连续 RAW10，帧序号 0–4，单帧 7,992,000 字节。全尺寸取到 5 张 RAW10，单帧 31,968,000 字节。全尺寸使用一个 RAW 输入缓冲，转换和检验期间由驱动接住待丢弃的帧。两次停流均恢复显示、触控和基带。Snapshot JPEG 为 1920×1080，重新打开并应用 EXIF 后为 1080×1920。取得彩色实拍参考前继续使用现有 sRGB 配置和传感器黑电平。
+
+重连时先核对机型、内核和 boot ID。新启动先读取 pstore 及前次内核日志，再接续实测。项目根目录的 `tools/camera/recovery-status.sh` 支持原始 DEFLATE pstore 和 ECC 尾注，也会查 systemd-pstore 与最多六次启动日志。
 
 ```sh
 tr -d '\000' </proc/device-tree/model
@@ -45,7 +60,7 @@ grep -E 'Cma(Total|Free)' /proc/meminfo
 - [前摄基线](../../patches/camera/0001-g9209-front-camera.patch) 提供 PMIC、3 条 I²C 总线、MCLK、前摄和接收器。现有设备树空间有限，后摄候选驱动复用这些资源，不扩大 BOOT。
 - [接收器增量](../../patches/camera/0002-g9209-rear-receiver.patch) 基于前摄基线，前后各注册一个媒体设备。CAM0 和 SYSMMU 共用，两个流互斥。后摄只读检查显示共用的 M4S4，禁止复位、清零或切换其时钟。候选驱动也不直接改写 TOP05。只有显式启用后摄 DMA 才创建后摄 IRQ 映射。诊断模式不注册该 IRQ。
 - 已从原厂内核 `8951a1cb423dbc64d565ce1d9e632bae8007777a` 的 `top0_group2` 核对选钟。TOP05 的 CSIS0 和 BNS A 在旧日志中均选择父时钟 6，即 CAM_PLL。新驱动在访问下游寄存器前核查 TOP0 的 CAM_PLL 使能及锁定位、分频忙位、TREX 和四条 RXBYTE 门控。若返回 `-EHOSTDOWN`，先核对本次打印的时钟值。旧探针写过父时钟 2，不能据此定位当时卡死的环节。后摄设置 D-PHY 时保留无关位。
-- [后摄 TOP0 时钟补丁](../../patches/camera/0003-g9209-rear-top0-clocks.patch) 接在 0001、0002 后。它在 CCF 注册 CSIS0 和 BNS A 的独立 mux、divider、gate。设备树把两者接到前摄已使用的 CC PLL，后摄两路均为 532 MHz。驱动先核对电源域与共享 PHY，再持有时钟，并在失败和停流时释放。阶段 1 只核对 TOP0。这个候选通过 ARM64 编译与接收器模拟，尚未上机。
+- [后摄 TOP0 时钟补丁](../../patches/camera/0003-g9209-rear-top0-clocks.patch) 接在 0001、0002 后。它在 CCF 注册 CSIS0 和 BNS A 的独立 mux、divider、gate。设备树把两者接到前摄已使用的 CC PLL，后摄两路均为 532 MHz。驱动先核对电源域与共享 PHY，再持有时钟，并在失败和停流时释放。阶段 1 只核对 TOP0。真机 #16 使用这两个时钟完成了 CSI 包与 DMA 两档验收。
 - [板级驱动](g9209-camera-board.c) 按机型与总线路径匹配，检查 PMIC、供电电压、两个 24 MHz 时钟和硬件标识。后摄 I²C 地址为 0x2d，73C2 为 0x3d。先设置 0x0008=1、0x6428=8、0x642a=0，再经 SPI 向 0x00080000 传入 200112 字节的 EVT1 固件，每块最多 256 字节。芯片计算的 CRC32 应为 0x1c5e8d18。启动后以 0x003a=1 旁路，暂不启用未经验证的逐机校准。
 - [S5K2P2 驱动](s5k2p2.c) 提供曝光、模拟增益、消隐、9 位绝对焦距控制和可选 OIS。诊断字符串中的 Rev. 3 对应 0xf0、固件选择器 **4**。旧的选择器 3 属于 0xc7，本机用它时帧计数停在 0xff。正确模式为 6 和 0，HTS 均为 5880，原厂 VTS 分别为 1586 和 3168。预览取流的候选配置额外将 VTS 设为 3172，目标约 30 fps。独立传感器测试保留原厂时序。
 - 5328×3000 每张未压缩 RAW10 占 31,968,000 字节。全尺寸 SoftISP 和验收工具现用一个 RAW 输入缓冲与一个独立的丢帧缓冲，合计约 61 MiB，先前为 91.5 MiB。两个 RGB 输出使用 udmabuf。16 MP 模式以降低连续内存压力为先，转换期间会有意丢帧，不能按预览帧率验收。96 MiB CMA 仍可能因占用或碎片而不足。
@@ -56,14 +71,16 @@ grep -E 'Cma(Total|Free)' /proc/meminfo
 在项目根目录执行。输入目录应包含来自本机的 `fimc_is_fw2_2p2.bin` 和 `companion_fw_2p2_evt1.bin`，对应 SHA-256 为 `4acdec69c0aba561ad7d3d1c08d70b1411485903f81d9a639dad1a697293b26f` 和 `80196df3922dc337f25407bdfc4aa1688f410e404b20afb2e8255079e2e7726f`。
 
 ```bash
-build=src/linux-7.4-rc5-g9209-camera-build
 out=$(mktemp -d)
-tools/camera/build-candidate.sh /path/to/stock-camera "$out/dual"
+KERNEL_SRC=/path/to/g9209-camera-source KERNEL_BUILD=/path/to/g9209-camera-build \
+  tools/camera/build-candidate.sh /path/to/stock-camera "$out/dual"
 (cd "$out/dual/stage" && sha256sum --check SHA256SUMS)
 python3 tools/camera/check-firmware.py "$out/dual/stage/lib/firmware/samsung"
 ```
 
-脚本默认从已应用 0001 的 `src/g9209-inst` 复制两个源文件，在临时目录应用 0002。可用 `KERNEL_SRC`、`KERNEL_BUILD`、`CROSS_COMPILE` 指定源码、含匹配 `Module.symvers` 的构建树及工具链。驱动包包含三个模块、四个模式文件、73C2 固件及统计工具。脚本不会给手机安装文件或刷 BOOT。固件仅保存在本地包中。
+脚本从相机内核树复制传感器和接收器源码，在临时目录补齐 0002、0004、0005、[0006](../../patches/camera/0006-g9209-rear-early-stop.patch) 和 [0007](../../patches/camera/0007-g9209-front-linear-exposure.patch)。构建完整双摄时，内核与 DTS 需要先用 0003 的后摄 TOP0 时钟补丁构建。使用与手机内核版本对应的源码、含匹配 `Module.symvers` 的构建目录与相同工具链。可通过 `CROSS_COMPILE` 指定交叉编译器前缀。驱动包包含三个模块、四个模式文件、73C2 固件及加载和统计工具。
+
+后摄模块的快速上传使用与运行内核匹配的 `drivers/pinctrl/samsung/pinctrl-samsung.h`。该头文件中的结构是内核私有接口，升级内核时须重新审查和构建。代码核对已申请的四条线、控制器、bank 和偏移，仅在 73C2 固件批量写入时复用 gpc3 的映射、时钟和自旋锁，每发一个字节就释放锁。控制器不匹配或以 `slow_upload=1` 加载时使用原来的 GPIO 路径。普通命令、片选时序和 SRAM CRC 检查均保留。
 
 构建时运行 [接收器模拟测试](../../tools/camera/test-receiver.sh)，用实际候选函数配合模拟寄存器和 VB2 队列，检查各步骤访问范围、超时回退、单缓冲回收、CSI 错误与合并中断。检测到非法槽位后，即使有迟到的帧结束中断，也必须把缓冲留到停流时再回收。模拟的 100 对中断中返回了 33 个应用帧，另有 67 帧进丢帧缓冲。此数据仅说明模拟的队列行为。
 
@@ -74,9 +91,9 @@ python3 tools/camera/check-firmware.py "$out/dual/stage/lib/firmware/samsung"
 1. 用原前摄核对基础功能。将校验过的后摄固件放到固件搜索路径，单独装入 `g9209-rear.ko sensor_only=1`。检查两档计数增长和停流 0xff。该路径不注册接收器，不访问 CSIS、FLITE 或 SYSMMU。模块需要手动卸载。
 2. 重新装入时增加 `test_lens=1` 可单独检查 Rumba 状态与 AK7345 的 16、32、0 位置回读。寄存器回读无法证明光学合焦。默认防抖关闭。
 3. 使用同一包的 `s5k4e6.ko` 和 `exynos7420-cam.ko`。先装接收器，再装不带 `sensor_only` 的后摄模块。完整绑定时 V4L2 会持有传感器模块引用，重载前先关闭两路相机的客户端，卸载接收器以释放引用，再卸载后摄模块。不要强制卸载。接收器的只读模块参数 `rear_check` 在后摄绑定时执行一次，下表各项互相独立。
-4. 核对每项结果、重启前日志以及屏幕稳定性后，才能考虑单独试验 `rear_dma=1`。其默认值为 0，禁止和非零 `rear_check` 合用。先验证预览，随后测试全分辨率。当前尚无后摄 DMA 成功记录。
+4. 核对每项结果、重启前日志以及屏幕稳定性后，才能考虑单独试验 `rear_dma=1`。其默认值为 0，诊断模式要求关闭 DMA。先验证预览，随后测试全分辨率。实机已通过这两项。
 
-对于步骤 1 和 2，先从主机用独立的 `packages.sha256` 核对压缩包，再在手机的私有临时目录解包。确认已取得历史故障记录后，在解包目录执行 `python3 bin/rear-sensor-check.py preflight`。这一步只读，校验机型、已加载的基线模块、包内文件及完整的 `uname -v`。本次目标为 `#15 SMP PREEMPT Thu Dec 10 15:33:09 GMT 2026`，该内核没有启用 CONFIG_MODVERSIONS。若版本不同，应先找到对应构建树并重建，保留设备上的更新。
+对于步骤 1 和 2，先从主机用独立的 `packages.sha256` 核对压缩包，再在手机的私有临时目录解包。确认已取得历史故障记录后，在解包目录执行 `python3 bin/rear-sensor-check.py preflight`。这一步只读，校验机型、已加载的基线模块、包内文件及完整的 `uname -v`。21:05 候选目标为 `#16 SMP PREEMPT Fri Dec 11 16:34:35 GMT 2026`，该内核没有启用 CONFIG_MODVERSIONS。若版本不同，应先找到对应构建树并重建，保留设备上的更新。
 
 预检后单独执行 `python3 bin/rear-sensor-check.py sensor`，查看新内核日志。两种模式的几何、HTS、VTS、四通道和初始化寄存器均应符合 F0 记录，计数要增长，停流读回 255，返回码为 0。确认屏幕和前摄正常后，才另行执行 `python3 bin/rear-sensor-check.py lens`。脚本在检查时占用空闲的前摄 VB2 队列，不采集前摄图像。固件同名文件有差异时停止。退出时卸载本次加载的模块，并仅删除本次新建且未被更换或修改的固件。
 
@@ -86,7 +103,7 @@ AK7345 斜坡移动结束后读取 9 位目标寄存器。Rumba 使能后等待 
 | --- | --- |
 | 0 | 只注册媒体设备，默认禁止后摄 STREAMON |
 | 1 | 核对电源域、M4S4 和接收时钟门控。应用 0003 后只到 TOP0 |
-| 2 | 在电源和时钟检查通过后读取 CSIS0 版本，预期 0x9000100d |
+| 2 | 在电源和时钟检查通过后读取 CSIS0 版本，#16 上为 0x9000000d |
 | 4 | 确认无 DMA 地址转换后只读空闲 FLITE0 和 SYSMMU 版本、控制及状态。预期版本 0x60020014，仅接受控制字 3 且已阻塞，或控制字 0 且已解除阻塞 |
 | 3 | 启动 2664×1500 CSI 接收，轮询 VC0 帧起止并记录错误位。无 FLITE 和 SYSMMU 寄存器访问，不打开 DMA |
 
@@ -149,7 +166,9 @@ python3 bin/capture_check.py front full 1 --frames 12 --exposure-us 10000 --gain
 
 可选的 [PipeWire 补丁](../../patches/camera/pipewire-1.4.2-g9209-srgb.patch) 适配 [Debian 的 PipeWire 1.4.2 源码](https://deb.debian.org/debian/pool/main/p/pipewire/pipewire_1.4.2.orig.tar.bz2)。仅为两颗传感器的六种 RGB 输出在候选及活动格式中声明全范围、RGB 矩阵、sRGB 曲线和 BT.709 原色。拒绝冲突的格式和协商后静默变化的布局。数组和只读元数据不再通过仅支持标量的属性接口下发。损坏或长度不符的帧交还数据循环回收。
 
-普通 eventfd 会合并多个完成事件，旧回调每次只取一帧。插件为双摄 RGB 流启用信号量模式，暂停后清除旧队列，并保留仍由客户端持有的槽位。ARM64 测试对双缓冲和四缓冲各模拟 64 轮合并通知，共识别 256 个可交付帧和 128 个需要回收的错误帧。还需在 GNOME 连续切换、暂停和恢复时复测。
+普通 eventfd 会合并多个完成事件，旧回调每次只取一帧。插件为双摄 RGB 流启用信号量模式，暂停后清除旧队列，并保留仍由客户端持有的槽位。ARM64 测试对双缓冲和四缓冲各模拟 64 轮合并通知，共识别 256 个可交付帧和 128 个需要回收的错误帧。
+
+[第二个 PipeWire 补丁](../../patches/camera/pipewire-1.4.2-g9209-rgb-choices.patch) 由 `build-spa.py` 在 sRGB 补丁之后应用。Snapshot 的 Aperture 在 GTK 主线程逐项搜索格式。仅在两颗已知传感器、各 RGB 格式的尺寸列表完全相同且无 modifier 时，保留独立 RGBA 选项，把其余五种排列按相同尺寸合并。宽高保持成对。前后摄条目由 240、318 减少到 80、106，展开后的 234、312 种独立组合及色彩字段均未变化。试验中把 RGBA 也合并会触发额外的 RGBx 重协商，已弃用该版本。
 
 在目标机核对 Debian 13 arm64、PipeWire 1.4.2、系统 SPA 目录和已有服务环境，保留原有的自定义路径。先在私有目录验证两份用户态包，再将它们装入同一前缀。插件只增加 `/opt/g9209-camera/lib/spa-0.2/libcamera/libspa-libcamera.so` 及许可证。保留系统模块和 [原有库路径](../../rootfs/camera/50-g9209-libcamera.conf)。将 [可选配置](../../rootfs/camera/60-g9209-camera-srgb.conf) 用于 PipeWire 和 WirePlumber 的用户服务，默认回退到 `/usr/lib/aarch64-linux-gnu/spa-0.2`。如原来已设置 `SPA_PLUGIN_DIR`，先合并路径。重载用户服务配置并重启这两个服务会中断当前音视频会话。回滚时撤销本次增加的配置，恢复原环境和配套版本。
 
@@ -170,13 +189,36 @@ python3 /opt/g9209-camera/bin/snapshot_check.py rear --seconds 3 --require-srgb
 
 [libcamera v0.4.0 补丁](../../patches/camera/libcamera-0.4.0-exynos7420.patch) 同时改动 libcamera、SoftISP 和 IPA 的共享结构。请成套构建和安装，保留匹配的 `.sign` 和调校 YAML。原厂 `libexynoscamera3.so` 的 SHA-256 为 `d4e72be72488f25f70b4947906358cc1564dbba30760db8e01962230ccfc4885`。
 
-- 原厂 Camera3 静态元数据给出前摄 RGGB、后摄 GRBG，Android 顺时针角度为 270°、90°。V4L2 逆时针角度相应为 90°、270°。旁路、镜像和读出模式可能改变相位，应在各档用已知红蓝色块和方向标记复核。
-- 前摄使用实测黑电平 64。后摄暂用同一值，待遮光测量。YAML 以 16 位数值 4096 表示。前摄现保留 10 位精度到 sRGB 查表，低光的 64、65、66 分别映射为 0、3、7。自动白平衡扣除黑电平并排除欠曝、过曝、明显偏色及跨越色块边界的样本。关闭 `AwbEnable` 可锁定白平衡或设置 `ColourGains`。输出 RGB 标为 sRGB，原始数据标为 RAW。
+- 原厂 Camera3 静态元数据给出前摄 RGGB、后摄 GRBG。两档前摄的 RAW10 红蓝样本均测得 GRBG，驱动已按实测格式修正。Android 顺时针角度为 270°、90°，V4L2 逆时针角度相应为 90°、270°。后摄仍需用红蓝色块实拍复核。
+- 前摄使用实测黑电平 64。后摄在非受控暗场的短曝光下四相中位数也是 64，保留此值，仍需完全遮光验证。YAML 以 16 位数值 4096 表示。前摄现保留 10 位精度到 sRGB 查表，低光的 64、65、66 分别映射为 0、3、7。自动白平衡扣除黑电平并排除欠曝、过曝、明显偏色及跨越色块边界的样本。关闭 `AwbEnable` 可锁定白平衡或设置 `ColourGains`。输出 RGB 标为 sRGB，原始数据标为 RAW。
 - 自动曝光在白平衡后的线性信号上以 18% 灰为目标，结合各 Bayer 单元最高通道的第 98 百分位保护高光。支持 `ExposureValue` ±2 EV 和 `AeEnable` 锁定。按请求保存对比度、曝光补偿、白平衡和对焦触发，保留 16 帧独立统计，防止后来的帧覆盖尚未处理的数据。用 `cam --metadata` 可核对每帧使用的黑电平、颜色增益、去除增益后的 3×3 矩阵及 AE/AWB 开关。实际快门时长、镜头屈光度仍需单独核验。
-- 统计行号以输出裁剪区为原点。前摄 2608×1960 裁到 1920×1080 的合成回归测试中，原逻辑只统计了 76,800 个样本，修正后前后摄都得到 129,600 个。后摄 640×480 得到 19,200 个。去马赛克保留左右各两列边界，全尺寸 5328×3000 RAW 可输出 5324×3000 RGB。
+- 统计行号以输出裁剪区为原点。前摄 2608×1960 裁到 1920×1080 的合成回归测试中，原逻辑只统计了 76,800 个样本，修正后前后摄都得到 129,600 个。后摄 640×480 得到 19,200 个。去马赛克保留左右各两列边界。S5K2P2 的 5328×3000 RAW 最大输出 5324×2984 RGB，2664×1500 RAW 最大输出 2660×1496 RGB。两档分别从第 14 和第 2 行起算，编号从 0 开始。1080p 和 640×480 的居中取景位置不变。
 - 后摄选取 S5K2P2 对应的 D65 与 A 光源矩阵，来自原厂 HAL 的 0x158cc0、0x158d08、0x158d50、0x158d98。将白平衡后的线性 RGB 经 D50 XYZ 转到 sRGB，按蓝红增益比的对数插值，再执行 sRGB 曲线。前摄原厂矩阵为单位矩阵。两者都需要日光和暖光下的实拍色卡，当前没有可报告的实测色差。
 - 对焦从画面中央绿色像素的横向和纵向同相差分计算对比度，逐帧输出归一化的 `FocusFoM`，用粗扫和细扫选择 0–511 的 AK7345 位置。支持连续和单次触发，低照度和无纹理时保持或回退。连续模式在画面重新出现持续纹理后可再次合焦。当前没有镜头屈光度标定。
 - 后摄元数据中的 `AfState` 为 0 空闲、1 扫描、2 算法判定合焦、3 失败。暗场单次扫描会超时。镜头移动后等待两帧，再核对延迟控制记录，最多另等四帧。写入未被接受时不会宣告成功。这个状态不能证明机构已经到位，需结合实拍清晰度与镜头回读。
+
+### 前摄两组曝光和增益同步
+
+12 月 12 日 07:47 UTC 已将 [0007 前摄修复](../../patches/camera/0007-g9209-front-linear-exposure.patch) 加载至 #16。此前前摄 768 行曝光时两组绿色响应比约为 1.33，1536 行时约为 0.67。两档 EVT1 模式表都把 `0x021e` 初始化为 1020 行。旧驱动只写 `0x0202` 和 `0x0204`，其中一组绿色几乎不随曝光行数变化。12 月 11 日的实拍色块仍能辨认 Bayer 顺序，请勿用作新驱动的白平衡或颜色矩阵。
+
+**证据与边界**　[本机原厂 ISP 固件检查](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/front-exposure/regions-v3.json) 的 REA 记录为 `ev_cd702165da4c226307291a513b44da7369f294da8f9282cf8ec2d727d0a972e5`。Binwalk 3.1.0 仅用于辨认输入。单独用 Capstone 检查 Thumb 分支，并以 [Unicorn 回放程序](../../tools/camera/test-front-firmware.py) 验证线性模式的报文拼装。入口 `0x82bde`，构造数据后在 `0x82c50`、`0x82c90`、`0x82cc8`、`0x82d08` 跳过实际传输。五组模拟输入均在 `0x0202/0x0204` 和 `0x021e/0x0220` 产生相同曝光及模拟增益。该试验限定于所选分支，未在手机上执行原厂 ISP。复核命令为 `python3 -B tools/camera/test-front-firmware.py /path/to/fimc_is_fw2_2p2.bin`。[报文记录](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/front-exposure/stock-writes.log)
+
+驱动在每次修改曝光或模拟增益时使用组保持，把同一个值发给相应的两个寄存器。传输失败也会尝试解除保持并返回首个错误。未改数字增益、曝光范围、帧长或白平衡值。[主机模拟](../../tools/camera/test-front-controls.c) 检查 4–2032 行、增益码 32–512、关闭状态、VBLANK 与四处模拟写失败。实机仅在音视频空闲时短暂停启用户媒体服务和双摄服务，BOOT 与启动 ID 未变化。
+
+下表为同一现场、中心 128×128 的 RAW10 绿色相位中位数，未扣黑电平。每组采 5 帧，检查第 5 帧的数值。只保存统计。
+
+| 模式 | 曝光行数 | 增益码 | 更新前 G0 / G3 | 更新后 G0 / G3 |
+| --- | ---: | ---: | ---: | ---: |
+| 1304×980 | 256 | 32 | 228 / 105 | 105 / 105 |
+| 1304×980 | 768 | 32 | 229 / 189 | 188 / 188 |
+| 1304×980 | 256 | 64 | 393 / 147 | 146 / 147 |
+| 2608×1960 | 1536 | 32 | 148 / 192 | 192 / 192 |
+| 2608×1960 | 768 | 64 | 未采 | 192 / 193 |
+| 2608×1960 | 256 | 32 | 未采 | 85 / 85 |
+
+六组全帧绿色均值相差至多 0.58 级。全部十组均无序号缺口、接收错误或停流异常。增益码 64 使用同一 RAW 检查工具的测试副本，仅调整设置、回读检查和输出标记。完整数据见 [升级记录](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/front-exposure/upgrade-front.log) 和 [复算程序](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/front-exposure/replay.py)。
+
+[更新后的 libcamera 检查](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/check-front-4.log) 中，前摄预览、1080p 和全尺寸末帧的自动白平衡增益分别约为 2.41/1.41、2.37/1.50 和 2.32/1.52。手动 2 倍增益、白平衡 1.25/1.5 正常回读。前摄全尺寸 JPEG 旋转至 1960×2604，含 sRGB ICC，校验后即删除。后摄 1080p 交付 12 帧，停流正常。这些数据可验证相位响应和软件处理链路，实际色差仍需受控色卡。这次没有自动打开 GNOME 相机，保留桌面图标启动的单次观察。
 
 ### 后摄防抖对照
 
@@ -212,6 +254,8 @@ python3 tools/camera/calibrate.py patches dark.log gray.log red.log blue.log
 第一条命令从匹配哈希的原厂库复算色彩矩阵。第二条命令默认选择曝光 256，可用 `--exposure 4` 分析短曝光。以灰卡各相减去暗场后的值归一化红蓝响应，辨认 Bayer 顺序并估算白平衡增益。退出码 2 表示实测排列与驱动声明不一致，退出码 1 表示样本不足或配置不一致。输出只供复核，不会改写设备和调校文件。四个色块不足以替代多色卡的色差测量。
 
 ### 镜头暗角和边角色偏
+
+使用 18:46 UTC 更新的 `g9209-camera-check` 和匹配的 `calibrate.py`。9×7 网格保留内部位置，后摄首尾两排在预览和全尺寸分别内缩 2 行和 14 行，避开非图像数据。旧后摄网格会被拒绝。前摄位置不变。
 
 先确认 Bayer 排列。每档单独在固定曝光和增益下采一份遮光、一份均匀漫射白板，再将手机在镜头轴线上旋转 180° 采第二份白板。白板应填满画幅，避开纹理、热点、阴影和频闪。只在明确指定 `flat` 时才记录 9×7 个 48×48 区域的四相分位数。每份使用不同文件，确认采集与还原成功。
 
@@ -287,6 +331,10 @@ python3 -B tools/camera/test-libcamera.py "$out/colour/src" "$out/colour/build" 
 src=/path/to/libcamera-v0.4.0
 out=$(mktemp -d)
 patch --batch --fuzz=0 -d "$src" -p1 < patches/camera/libcamera-0.4.0-exynos7420.patch
+patch --batch --fuzz=0 -d "$src" -p1 < patches/camera/libcamera-0.4.0-g9209-neon.patch
+patch --batch --fuzz=0 -d "$src" -p1 < patches/camera/libcamera-0.4.0-g9209-rows.patch
+patch --batch --fuzz=0 -d "$src" -p1 < patches/camera/libcamera-0.4.0-g9209-preview.patch
+patch --batch --fuzz=0 -d "$src" -p1 < patches/camera/libcamera-0.4.0-g9209-front-ae.patch
 meson setup "$out/build" "$src" --buildtype=release --prefix=/opt/g9209-camera --libdir=lib \
     -Dpipelines=simple,uvcvideo -Dipas=simple -Dcam=enabled
 ninja -C "$out/build"
@@ -296,26 +344,165 @@ python3 tools/camera/test-libcamera.py "$src" "$out/build" "$out/stage/opt/g9209
 
 交叉构建时在 Meson setup 和测试脚本中都加 `--cross-file /path/to/trixie-arm64.ini`。测试脚本支持使用字面量定义 `cpp`、`sys_root`、`cpp_args`、`cpp_link_args` 的 AArch64 文件。先在宿主验证两个算法测试，再以 QEMU 执行打包后的 IPA 和去马赛克代码。模拟用 memfd 代替 DMA-BUF，`DMA_BUF_IOCTL_SYNC` 预期返回 ENOTTY。真机缓存一致性需另测。
 
-传入 `CAMERA_CHART_MATRICES` 时额外运行四组 24 色块成片测试。也可以为 `test-libcamera.py` 添加 `--chart-matrices /path/to/matrices.json`。测试通过原厂矩阵的逆变换合成 RGGB 和 GRBG，运行实际 ARM64 软件 ISP 和 `cam` 的 PPM 写出代码，再对成片计算 ΔE00。前摄使用与后摄相同的模拟光源增益，前摄矩阵为单位阵。另测 JPEG、ICC、EXIF、八种方位、模糊方向和非法网格。
+传入 `CAMERA_CHART_MATRICES` 时额外运行四组 24 色块成片测试。也可以为 `test-libcamera.py` 添加 `--chart-matrices /path/to/matrices.json`。测试通过原厂矩阵的逆变换生成 RAW10，以双路 GRBG 的模拟源运行实际 ARM64 软件 ISP 和 `cam` 的 PPM 写出代码，再对成片计算 ΔE00。前摄使用与后摄相同的模拟光源增益，前摄矩阵为单位阵。另测 JPEG、ICC、EXIF、八种方位、模糊方向和非法网格。
+
+## 当前安装与全尺寸拍照
+
+手机上的 `g9209-dual-camera.service` 已启动并设为开机启用。它核对机型、`uname -v` 与包内文件散列，再从 `/opt/g9209-camera/kernel` 加载两路模块。安装过程中已实测停用服务后恢复系统前摄模块，再启动服务恢复双摄。当前 #16 保持运行，下一次冷启动仍需验收。原 libcamera 安装保存在 `/opt/.g9209-camera-before-20261211-2120`。[开机服务](../../device-config/g9209-dual-camera.service) · [部署日志](../../src/linux-7.4-rc5-g9209-camera-build/camera-wifi-20261211-2105/deployment-active.log)
+
+07:52 UTC 用 `phone.sha256` 从手机根目录校验 74 个文件，并复核现用和回退目录的完整散列。当前启动的临时目录 `/run/g9209-gnome.HPYIim87` 内匹配的新清单是 `phone-4.sha256`，早先的 `phone-final.sha256` 对应前摄更新前的版本。[实机复核](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/health-front-4.log)
+
+从 GNOME 的「相机」图标启动，两路均协商 1920×1080 RGBA、30/1 并声明 sRGB。实测接收器约交付前摄 20–23、后摄 13–14 帧/秒。后摄每次启动时重新加载 73C2 固件，本轮上传约 0.82–0.97 秒。直接用 libcamera 测后摄时，1080p 平均每帧处理 66.7 ms，1280×720 平均每帧处理 30.0 ms，分别交付 14.9 和 29.2 帧/秒。传感器帧周期均为 33.3 ms。[libcamera 性能记录](../../src/linux-7.4-rc5-g9209-camera-build/camera-wifi-20261211-2105/preview-performance.log)
+
+全尺寸 JPEG 使用命令行。关闭占用摄像头的客户端，确认 `cam -l` 中的编号后，指定一个新的文件名。该命令依赖 Debian 的 GdkPixbuf Python 绑定和 colord 的 sRGB 配置文件，手机上已具备。
+
+```sh
+LD_LIBRARY_PATH=/opt/g9209-camera/lib /opt/g9209-camera/bin/cam -l
+python3 /opt/g9209-camera/bin/capture_check.py front full 1 --frames 5 --jpeg "$PWD/front-full.jpg"
+python3 /opt/g9209-camera/bin/capture_check.py rear full 2 --frames 5 --jpeg "$PWD/rear-full.jpg"
+```
+
+导出器核对 RAW 接收器停流结果、RGB 缓冲尺寸和元数据，再按相机安装方向旋转编码。前摄 2604×1960、后摄 5324×2984 对应输出 1960×2604 和 2984×5324。两路 JPEG 已在手机上重新解码并验证 sRGB ICC。已有文件会保留，临时文件权限为 0600。[后摄新版实拍](../../src/linux-7.4-rc5-g9209-camera-build/camera-incident-20261212-1812/installed-full.log) · [旧版全尺寸 JPEG 验证](../../src/linux-7.4-rc5-g9209-camera-build/camera-wifi-20261211-2105/full-size-jpeg.log)
+
+### Wayland 真机验收
+
+12 月 12 日 09:10（手机时间，UTC+8）用户报告切换到后摄无画面、界面卡住。09:10:46 开始准备后摄，09:10:55 完成固件校验。内核开流和开始停流的原始时间戳为 30584.624456 和 30584.626084 秒，间隔 **1.628 毫秒**。先前按日志入库时间计算的 406 微秒已更正。此时首帧尚未到达，FLITE0 等待排空超时，返回 `-110`。日志不能确定哪个客户端首先取消。此前的 Xvfb 验收未覆盖 Wayland。复测旧版点击到首个后摄缓冲需 12.751 秒，记录了 43 次 GTK 子表面断言。[内核原始时间](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/panel-0736.log) · [事件时间线](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/timeline.log) · [原版复现](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/wayland-original.log)
+
+1. 后摄上传 200112 字节固件后仍需通过 SRAM CRC32 `1c5e8d18`。接收器在首帧前收到关闭请求时，保持 DMA 缓冲和中断有效，最多等待 120 毫秒的首个有效帧起始，再按原路径检查 LAST_CAPTURE。真机 3 次 STREAMON 后不取帧就 STREAMOFF 均正常，关闭耗时 44.7–44.9 毫秒。[立即停流测试](../../tools/camera/test-early-stop.c) · [实机结果](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/upgrade-v1.log)
+2. [相机启动器](../../tools/camera/snapshot-wayland) 只在 Wayland 相机进程中禁用 GTK 子表面 offload 与 Vulkan，清除过时的 `GSK_RENDERER=gl` 强制设置。仅改 GTK 时后摄仍需 12.728 秒。叠加驱动修复后降至 4.164 秒，合并 SPA 格式选择后进一步降至约 2.1 秒。系统原始桌面文件保留，直接执行 `/usr/bin/snapshot` 会跳过启动器。
+3. [中文前摄起步](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/desktop-front-zh.log) 连续切换 6 次，后摄首缓冲依次为 2.080、2.087、2.175 秒，前摄为 0.678、0.830、0.756 秒。切换期间 GTK 操作查询最大延迟 0.201 秒。[后摄起步](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/desktop-zh2.log) 连续切换 4 次。两轮两路均可解码 JPEG，停流状态均为 0。
+4. [相隔 1.021 秒连点](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/desktop-rapid-zh.log) 触发了后摄刚开流就关闭的路径。[内核记录](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/desktop-repeat-kernel.log) 显示后摄停流返回 0，第二次点击后 1.406 秒前摄新会话交付首帧。再次切后摄为 2.089 秒。后摄照片亮度分位数为 25、89、127，排除了整张纯黑。计时到接收器首个缓冲，屏幕可见时延另需现场测量。Wayland 持续提交缓冲和收到回调可证明有刷新，无法判断屏幕每个像素。
+5. [空缓存测试](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/desktop-cold-zh.log) 中两路拍照和切换成功，但启动期操作查询延迟达 3.577 秒，未通过 3 秒门槛。[单测 GStreamer](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/cold-gst.log) 发现 282 个插件首次扫描约 1.99 秒，复用注册表约 0.06 秒。新启动器仅在缺少注册表时先限时初始化 GStreamer。测试分开记录启动到首缓冲、注册后至首缓冲和切换耗时。启动前的扫描仍计入总耗时。
+6. [GPU 日志](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/gpu-audit.log) 在 10:30 空缓存测试后摄预览期间记录 4 条 Panfrost `DATA_INVALID_FAULT`。该轮 JPEG 和接收器停流均正常，09:01 也曾有同类记录。10:36 两路 ICC 测试未再看到该错误。尚无证据将所有黑屏归因于传感器或 GPU。没有全局改动 GPU、显示或触控配置。
+
+#### GNOME 成片的色彩标记
+
+默认 GStreamer `jifmux` 写入 EXIF 方向，原版真机 JPEG 没有嵌入配置文件。[私有 JPEG 格式化插件](../../tools/camera/g9209jpeg.c) 包装系统 `jifmux`，保留原有 EXIF、XMP、压缩码流和时间戳。仅对 Snapshot、已知前后摄名称和方向匹配的图像，在写文件之前添加一个 APP2 段。已有 ICC、标记损坏、配置文件散列不符时保持原内容。插件的默认优先级为 0，仅相机启动器为本进程设置 257。不扫描或重写相册。
+
+[真机试用](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/desktop-icc-trial.log) 使用与安装版相同的 ARM64 插件和临时启动脚本，在 GNOME Wayland 解码前后摄 1920×1080 JPEG 并逐字节核对 `/usr/share/color/icc/colord/sRGB.icc`。EXIF 为 8、6，亮度分位数分别为 35/62/220、27/96/136。[带 ICC 的 24 张合成色卡](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/colour-spa2-icc.log) 通过原有误差门槛。嵌入配置文件说明接收者应按 sRGB 解读。真实白平衡和色差仍需受控场景。
+
+[全尺寸与手动控制](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/post-photo-0217.log) 验证了两路全尺寸旋转和 sRGB ICC。请求 10000 微秒、增益 2、白平衡 1.25/1.5，前后摄曝光回读分别为 9993、9996 微秒。[两轮 120 帧后摄对焦](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/af-uncontrolled.log) 均在下标 74 从扫描转到合焦，缓存位置指令均为 304，曝光 33222 微秒、模拟增益 16。场景未受控，不能由此推断实际焦面或光学防抖收益。
+
+#### 安装、回退与复测
+
+1. 模块与固件先核对 `modules4-front/stage/SHA256SUMS`，使用匹配 #16 的 `g9209-dual-camera.service`。当前安装目录为 `/opt/g9209-camera/kernel`。更换时先确保媒体客户端均已关闭，停用户音视频服务与套接字，再停双摄服务并留存原目录。文件替换完成后先启双摄服务，再恢复音视频服务与套接字。本轮未改动 BOOT，也未重启手机。
+2. 配套使用 21:05 构建的 libcamera 与最新的 `spa2`，核对 `spa2/files.sha256`。前摄曝光修复前的 modules3 保存在 `/opt/.g9209-kernel-before-20261212-0746`，后摄快速上传修复前的版本保存在 `/opt/.g9209-kernel-before-20261212-0130`，原始 SPA 在 `/opt/.g9209-spa-before-20261212-0133.so`。回退前确认散列正确，按上述停启顺序恢复两者，保留现有版本的副本。不要选用中途试验的 RGBx 版本。
+3. 在新的安装上，校验并解包 `snapshot-srgb-arm64.tar.zst`，在相机关闭时以 root 从解包目录执行 `python3 -IB install-snapshot.py --icc-plugin libgstg9209jpeg.so`。安装器验证板型、路径、系统 ICC、桌面入口和现有内容。不同的原文件会让安装中止。当前手机已安装。还原为只有 GTK 修正的版本，可恢复 `/opt/.g9209-snapshot-before-20261212-0238/snapshot-wayland`，再移出私有插件。完全撤销入口时先移出 `/usr/local/share/applications/org.gnome.Snapshot.desktop`，再移出专用启动器。保留发行版 `/usr/share/applications/org.gnome.Snapshot.desktop`。
+
+当前使用的 GStreamer 为 Debian 13 arm64 1.26.2。交叉编译输入保留在本轮 `icc/sdk` 和 `icc/runtime`，分别为已按设备 apt 索引校验的 `libgstreamer1.0-dev`、`libgio-2.0-dev` 头文件和设备对应的三个运行库。复现时从仓库根目录执行以下命令，输出目录须不存在。
+
+```bash
+d="$PWD/src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122"
+out=$(mktemp -d)
+tools/camera/build-snapshot-icc.sh "$out/arm" "$d/icc/sdk" "$d/icc/runtime"
+G9209_TEST_PROFILE="$d/icc/sRGB.icc" tools/camera/build-snapshot-icc.sh "$out/host"
+cc -O2 -Wall -Wextra -Werror -DG9209_SRGB_PATH="\"$d/icc/sRGB.icc\"" \
+  tools/camera/test-snapshot-icc.c $(pkg-config --cflags --libs gstreamer-1.0) -o "$out/markers"
+"$out/markers"
+```
+
+主机复测上面的 `test-libcamera.py --desktop-spa` 时，给该命令设置 `GST_PLUGIN_PATH_1_0="$out/host"`、`GST_PLUGIN_FEATURE_RANK=g9209jpeg:257` 和 `GST_REGISTRY="$out/registry.bin"`。测试会核对 24 张照片的 ICC 散列、机型、方向和颜色。正常使用时不要全局导出这些环境变量。
+
+在手机上，以运行 GNOME 的账户执行下面的 [Wayland 测试](../../tools/camera/test-wayland.py)。需要桌面未锁定、无人占用相机，且允许本次测试短暂打开相机。每轮只控制自己启动的 PID，用临时目录保存私有设置和测试图片，退出即清除。读取 Wayland 事件只计数，不写协议内容。测试不主动关闭用户的相机。
+
+```sh
+export XDG_RUNTIME_DIR=/run/user/0 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/0/bus
+export PYTHONPATH=/opt/g9209-camera/bin
+python3 -B test-wayland.py --chinese --warm-cache --camera-id '内置前摄像头' \
+  --first front --switches 6 --seconds 3 --max-switch 3 --require-icc
+python3 -B test-wayland.py --chinese --warm-cache --camera-id '内置前摄像头' \
+  --first front --switches 3 --seconds 3 --switch-back-after 0.9 --max-switch 3 --require-icc
+```
+
+Snapshot 48.0.1 的 `src/widgets/window.rs` 在窗口首次激活后才调用 `camera.start()`。10:38 后部分远程启动只有一次窗口提交，AT-SPI 显示窗口可见但未激活，前后摄都没有新的会话。旧启动器也复现。[前台激活受阻记录](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/desktop-final-warm2.log) 和 [旧版对照](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/diag-old-wrapper-after.log)。应由现场点开 GNOME 相机复核，保留桌面的焦点和锁屏策略。
+
+最终安装版本另用手机本地 Cage 嵌套 Wayland、Xvfb、原用户总线和相机门户验收。嵌套显示缺少 X11 窗口管理器，出现 ChangeProperty/Atom 警告。缓存已建立时，[快速切回再拍照](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/nested-portal-rapid.log) 通过，切回前摄 1.456 秒，重开后摄 2.401 秒，最大 GTK 查询延迟 1.537 秒，两张 ICC 正确。该环境首轮和 [新缓存后摄起步](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/nested-portal-cold.log) 均完成切换、JPEG、ICC 与停流检查，但最大操作查询延迟 4.355 和 4.240 秒，超过 3 秒门槛。嵌套显示的渲染耗时不能代表手机屏幕表现。
+
+复测嵌套显示时使用现有桌面会话总线，传入 `--private-display`。不要在同一个 `XDG_RUNTIME_DIR` 再运行 `dbus-run-session`。首次试验时另起的辅助功能总线退出后清除了原 AT-SPI 套接字。已单独恢复 GNOME 的 AT-SPI 启动器，核对 AT-SPI 初始化返回 0、屏幕键盘仍启用、gnome-shell PID 未变化。[恢复记录](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/atspi-restored2.log)
+
+#### 07:18 UTC 复查
+
+再次经已知主机密钥的 Wi-Fi SSH 连接。仍是 #16、同一启动 ID。前一轮退出到本轮开始之间没有新开流记录和 Panfrost 报错。15:19 手机真实桌面显示应用窗口，但未激活，测试没有开始取帧，详见 [启动记录](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/desktop-real-0719.log)。原有的实际 GNOME 前后切换、ICC 试用及最终包嵌套测试是三组不同证据，最终版本仍需现场点开「相机」确认观感。
+
+在同一嵌套 Wayland 环境以 Cairo 对照。前后摄 JPEG 都解码成功，但查找操作按钮耗时过长，进程占用约两个 CPU 核心，cluster0 升至 84°C，主动退出该测试。未将 Cairo 设为默认。新验收脚本在查找按钮时检查 6 秒时限，同时读取 cluster0 温度，测得 80°C 或以上就结束本次测试。该限制只影响验收程序，不改系统温控或应用设置。[退出路径实测](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/nested-guards-0726.log) 在 82°C 退出，两个接收器正常停流，未完成新一轮切换。随后[温度复核](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/idle-load-0727.log) 降至 38°C。不要把嵌套软件合成负载当作实机屏幕路径的温升数据。
+
+#### 桌面图标启动的单次观察
+
+2026 年 12 月 12 日 07:34 UTC 在 #16 启动 ID `0beefccc-f9db-4bb1-a0ca-71a186825d25` 上启用了临时用户服务 `g9209-snapshot-observe-0734.service`。它使用已有的 GNOME 总线，等到下一次 Snapshot 注册后采样，首次应用退出后再等 900 毫秒收集停流结果。最迟 12:23 UTC（手机 20:23）结束，不随开机启动。现场请从桌面图标启动，切到另一侧再切回，退出应用。等待时不要用自动验收程序启动 Snapshot。
+
+[观察程序](../../tools/camera/observe-snapshot.py) 不启动应用、打开摄像头、读取输入或图像。仅在应用注册后读取两组 sysfs 计数。原来每 250 毫秒采样一次，18:40 UTC 开始改为每 100 毫秒一次，每秒最多向已注册的唯一实例发一次只读 GTK 操作列表查询，禁用自动激活。记录时间、计数变化、响应异常和汇总，不保存操作列表。[主机模拟](../../tools/camera/test-observe-snapshot.py) 覆盖切换、卡帧恢复、错误和应用退出后的停流。[手机短时验证](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/observer-dry.log) 和 [启动后复查](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/observer-status.log) 均未触发开流。
+
+记录在手机 `/run/g9209-gnome.HPYIim87/physical.jsonl`，权限 0600，位于易失的 `/run`。需要在重启前留存。提前结束可在手机原 GNOME 会话运行 `systemctl --user stop g9209-snapshot-observe-0734`。使用 `t` 对齐同次开机 `journalctl -k -b -o short-monotonic`，并检查接收器停流状态、固件 CRC 和 Panfrost 错误。
+
+* 只有 `waiting` 与 `deadline` 时，表示没有采集到会话。应用注册后 8 秒没有活动流且未见过帧时记录 `waiting-for-preview`，还需检查焦点与权限。
+* `first-buffer-seen` 是首次采样到接收器交付计数，不能据此判断点击时刻或屏幕是否可见。短于采样间隔的会话可能漏记。
+* 开流时计数连续 2 秒不变记录 `no-frame-progress`，恢复时记录 `resumed`。停流后间隔 4 秒仍无新流会记录 `idle-after-stream`，可能源于正常切至后台。
+* `gtk-slow` 表示响应超过 500 毫秒。`gtk-no-reply` 包含超时或调用错误，需结合错误码、耗时和开流状态判断。开始注册时 GTK 接口可能还没有导出。
+
+12 月 13 日 00:09:45 UTC 起，观察文件为 `/run/g9209-gnome.HPYIim87/rows-1812/preview-2315/physical-2315.jsonl`，服务为 `g9209-snapshot-observe-2315`。等待窗口内不自动打开相机。前一个窗口只有等待和到期记录。
+
+12 月 12 日 18:40 UTC 开始的观察写入手机 `/run/g9209-gnome.HPYIim87/rows-1812/physical-1812.jsonl`，服务名为 `g9209-snapshot-observe-1812`。新记录在停流时加入 `maxProgressGapMs` 和 `maxPollMs`。前者从首次见到有效帧算到最后一次活跃采样，取两次观察到帧数增长之间的最长等待，包括尚未恢复的等待。后者衡量观察程序自身最大采样间隔。两者均无法直接测量屏幕刷新。
+
+#### 按内核时间复核后摄
+
+截至 07:37 UTC，[同一次启动的 46 次后摄 DMA 记录](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/stream-audit.jsonl) 包括命令行、桌面和嵌套显示测试。按上传标记分组，准备时间从 `preparing sensor` 算到 `sensor stream enabled`，不含界面等待或首帧传输。
+
+| 路径 | 准备时间中位数 | CRC 正确 | 正常停流 | 开流后 10 毫秒内开始停流 | 排空超时 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 更新前，无上传路径标记 | 9885.975 毫秒 | 15/15 | 14/15 | 1 | 1 |
+| GPC3 快速上传 | 1270.464 毫秒 | 31/31 | 31/31 | 5 | 0 |
+
+这 31 次快速上传耗时 815–972 毫秒。9 条 Panfrost 报错中，4 条落在 10:30 的后摄流内，另 5 条在后摄 DMA 周期外。10:38:01 的一次显示 `vblank wait timed out` 也在后摄周期外，比 10:38:35 的远程启动早约 34 秒。未发现 09:10 排空超时与上述两类显示故障同时出现，暂时无法推断因果关系。[时间复核](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/system-fault-times.log) · [显示告警](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/kernel-clock-audit.log)
+
+[分析工具](../../tools/camera/stream-history.py) 仅用 `_SOURCE_MONOTONIC_TIMESTAMP` 计算驱动事件间隔，与 `dmesg --time-format raw` 对照。用 `__MONOTONIC_TIMESTAMP` 选择应用窗口附近的日志，允许前后 250 毫秒余量。以 `--observer physical.jsonl` 指定同次启动的单次观察记录时，只选择从应用注册至最后一次观察附近的事件。缺少应用注册时不统计任何周期。窗口内的流也可能来自其他客户端。正常停流不证明屏幕已显示图像。
+
+```sh
+# 手机端提取本次启动的相关条目，输出到受保护的新文件
+umask 077
+journalctl -k -b --no-pager -o json --output-fields=MESSAGE,_SOURCE_MONOTONIC_TIMESTAMP \
+  --grep='rear DMA (preparing sensor|sensor stream enabled|stopping FLITE0|shutdown status)|73C2 (GPC3|GPIO) upload|companion SRAM CRC32|FLITE drain timed out|panfrost .*js fault|vblank wait timed out' > kernel-stream.jsonl
+
+# 仓库根目录复核本次存档
+d=src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122
+python3 -IB tools/camera/stream-history.py "$d/kernel-stream-0737.jsonl" --details | diff -u "$d/stream-audit.jsonl" -
+python3 -IB tools/camera/test-stream-history.py
+/usr/bin/python3 -IB tools/camera/test-observe-snapshot.py
+```
+
+#### 复现模块构建
+
+使用 #16 的构建目录和对应内核头文件。仓库中直接名为 `linux-7.4-rc5-g9209-camera-build` 的目录根部仍有 #15 产物，不能单凭目录名判断。核对 `include/generated/utsversion.h`、`.config` 和 `Module.symvers`。在旧前摄源码上复建时，发现只补接收器和版本号会漏掉 0003 的 CC PLL 时钟路径。该中间包未安装。构建脚本现在检查目标内核头文件是否有 CSIS0 时钟定义，必要时仅提取 0003 的接收器改动放进临时目录。仍需已支持该时钟的内核和设备树。
+
+从前摄基线重走补丁后，[交叉编译和模拟测试](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/front-exposure/clock-chain.log) 通过。移除调试信息和 GNU build ID 后，重建的前摄、后摄和接收器三个模块均与当前安装包逐字节一致。[比对脚本](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/front-exposure/compare-chain.sh) · [比对结果](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/front-exposure/compare-chain.log)
 
 ## 本机产物
 
-本轮候选位于 `src/linux-7.4-rc5-g9209-camera-build/camera-acceptance-20261211-1052/`。在该目录运行 `sha256sum -c packages.sha256` 和 `sha256sum -c evidence.sha256`，从仓库根目录用 `sha256sum -c 路径/sources.sha256` 复核源码。三个候选包可解到同一个空目录，分别核对 `driver-files.sha256`、`libcamera-files.sha256` 和 `spa-files.sha256`。此前各轮目录与前摄基线包均已保留。新旧版的代理接口和共享内存结构不同，切勿混用 IPA、libcamera 或调校文件。
+[#16 的 libcamera 及 IPA 签名](../../src/linux-7.4-rc5-g9209-camera-build/camera-field-20261212-2315/package/)与[暗角诊断工具](../../src/linux-7.4-rc5-g9209-camera-build/camera-incident-20261212-1812/flat/)已安装，核对该历史版本时使用[12 月 13 日 04:48 UTC 的 78 项清单](../../src/linux-7.4-rc5-g9209-camera-build/camera-field-20261213-0421/recovery/phone.sha256)。构建脚本按顺序应用主补丁、[AArch64 NEON 补丁](../../patches/camera/libcamera-0.4.0-g9209-neon.patch)、[后摄异常行修正](../../patches/camera/libcamera-0.4.0-g9209-rows.patch)和[1080p 分行处理](../../patches/camera/libcamera-0.4.0-g9209-preview.patch)，最后应用[前摄曝光稳定补丁](../../patches/camera/libcamera-0.4.0-g9209-front-ae.patch)。[逐字节回归](../../tools/camera/test-neon.cpp) 随 ARM64 构建运行。用 [PipeWire 真机拍照检查](../../tools/camera/test-pipewire-jpeg.py) 验证预览和 JPEG，测试图片只保留至单次检查结束。
+
+12 月 12 日 01:22 UTC 基线的安装包、输入、验证脚本和证据位于 [camera-gnome-20261212-0122](../../src/linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/)。在该目录运行 `sha256sum -c release.sha256` 和 `sha256sum -c evidence.sha256`。从仓库根目录用 `sha256sum -c 路径/sources.sha256` 复核源码。1 至 7 号相机补丁提供连续的构建顺序，`0003-g9209-kernel-20261211-session.patch` 是历史内核快照。
+
+| 01:22 UTC 基线文件 | 用途 |
+| --- | --- |
+| `modules4-front/g9209-dual-camera-candidate.tar.zst` | #16 使用此包中的接收器、传感器模块和固件。RAW 统计工具已更新 |
+| `phone.sha256`、`phone-pre-front.sha256` | 前摄更新后与更新前的 74 个手机文件散列 |
+| `spa2/g9209-pipewire-1.4.2-srgb-arm64.tar.zst` | 分组后的格式列表和完整 sRGB 声明 |
+| `snapshot-srgb-arm64.tar.zst` | GNOME 启动器、安装器、私有 GStreamer JPEG 插件和对应源码 |
+| `test-wayland.py`、`test-early-stop`、`regression-front-final.log` | 当时的窗口激活检测、实机立即停流工具及主机回归 |
+| `wifi-watch/`、`wifi-episodes.log` | 低开销记录器、测试、升级记录及本次启动的断开区间 |
+
+下表为 [12 月 11 日 21:05 基线](../../src/linux-7.4-rc5-g9209-camera-build/camera-wifi-20261211-2105/)。仍使用其中的 IPA 模块、调校文件、服务及内核构建输入。模块、SPA 插件、libcamera 和 IPA 签名已由后续版本替换。
 
 | 文件 | 内容 |
 | --- | --- |
-| `g9209-dual-camera-candidate.tar.zst` | 后摄板级与传感器、双摄接收器、前摄模块、固件和验证工具 |
-| `g9209-libcamera-0.4.0-colour-arm64.tar.zst` | ARM64 libcamera、签名 IPA、两个调校文件、cam、逐帧检查和桌面链路检查工具 |
-| `g9209-pipewire-1.4.2-srgb-arm64.tar.zst` | 可选的摄像头 SPA 插件及许可证 |
-| `camera-sources.tar.zst` | 本轮驱动、补丁、测试、说明与相关服务配置，不含固件或密钥 |
-| `driver-build.log`、`receiver-unit.log`、`ipa.log` | 模块构建、模拟寄存器和 ARM64 回归结果 |
-| `recovery-host.log` | 本轮主机的 USB、串口和 Wi-Fi 连接检查 |
-| `libcamera-sign-public.pem`、`*-files.sha256` | IPA 验签公钥及解包文件散列 |
-| `exposure-before.log`、`af-before.log` | 旧版前摄换档与 ARM64 模拟后摄失焦记录 |
-| `offline-tests.log`、`ipa-recheck.log` | 主机 ASan 和 UBSan 检查、ARM64 模拟采集、逐帧回调及色彩回归 |
-| `spa-build.log`、`verification.log` | 复建插件两个目录所得归档完全相同，另有三个包的解包复验 |
-| `desktop-jpeg.log` | ARM64 合成色卡经过主机 GStreamer 拍照与 JPEG 重开的 24 组数据 |
-| `inputs.sha256` | 在相邻的 `camera-build-inputs` 目录复核输入文件 |
+| `modules/g9209-dual-camera-candidate.tar.zst` | 前摄、后摄、双摄接收器、匹配 #16 的加载工具和固件 |
+| `g9209-libcamera-0.4.0-colour-jpeg-arm64.tar.zst` | ARM64 libcamera、签名 IPA、两套调校与带 sRGB ICC 的全尺寸 JPEG 命令 |
+| `g9209-pipewire-1.4.2-srgb-arm64.tar.zst` | GNOME 相机使用的 SPA 插件 |
+| `g9209-dual-camera.service`、`60-g9209-camera-srgb.conf` | 加载服务及 PipeWire、WirePlumber 配置 |
+| `trial-check*-csis21a.log`、`trial-rear-*.log` | 时钟、CSI 版本、接收包、DMA 与 SoftISP 真机记录 |
+| `rear-lens.log`、`snapshot-installed.log`、`full-size-jpeg.log` | 镜头回读、安装后双摄切换与全尺寸 JPEG 重开结果 |
+| `wifi-while-testing.log`、`wifi-observer-upgrade.log` | PCIe 健康采样与观察服务更新记录 |
+
+历史模拟与签名回归仍可在 `camera-acceptance-20261211-1052/` 核对。前摄两档的实测 Bayer 和四相位原始统计见 [16:00 前摄样本](../../src/linux-7.4-rc5-g9209-camera-build/camera-usb-20261211-1557/front-bayer-measured.json)。
 
 四档模拟亮度下的闭环测光最终灰阶为 116–120，最后 10 帧各档均无跳变。模拟日光和暖光下，灰卡位于大片红色背景中时两路中央均为 RGB (119,119,119)。竖纹和横纹目标的模拟峰位分别为 272 和 336，均准确返回，各用 17 条位置指令。所有 512 个理想峰位都通过了算法测试。
 

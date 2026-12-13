@@ -1,0 +1,318 @@
+diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -13,6 +13,10 @@
+ #include "g9209_neon.h"
+ 
+ #include <algorithm>
++#include <atomic>
++#include <condition_variable>
++#include <mutex>
++#include <pthread.h>
+ #include <stdlib.h>
+ #include <sys/ioctl.h>
+ #include <time.h>
+@@ -35,13 +39,168 @@
+  * Implementation for CPU based debayering
+  */
+ 
++/*
++ * Split a single 1080p frame between the existing ISP thread and one
++ * helper. A small, even strip keeps both cores busy on big.LITTLE while
++ * preserving the sensor phase and absolute row numbers for statistics.
++ * Only the ISP thread owns DMA synchronisation and emits completion.
++ */
++class DebayerCpu::PreviewWorker
++{
++public:
++	explicit PreviewWorker(DebayerCpu &owner)
++		: cpu_(owner)
++	{
++	}
++
++	~PreviewWorker() { stop(); }
++
++	bool configure(const StreamConfiguration &input, const Size &size)
++	{
++		if (!partial_.isValid() || partial_.configure(input))
++			return false;
++		partial_.setWindow(Rectangle(size));
++		partial_.enableFocusStats(cpu_.stats_->focusEnabled());
++		for (auto &buffer : buffers_)
++			buffer.resize(3 * cpu_.lineBufferLength_);
++		return true;
++	}
++
++	void stop()
++	{
++		if (!started_)
++			return;
++		{
++			std::lock_guard<std::mutex> lock(mutex_);
++			stopping_ = true;
++		}
++		wake_.notify_one();
++		pthread_join(thread_, nullptr);
++		started_ = false;
++		stopping_ = false;
++	}
++
++	bool process(const uint8_t *src, uint8_t *dst)
++	{
++		if (!started_) {
++			if (unavailable_ || pthread_create(&thread_, nullptr, threadMain, this)) {
++				unavailable_ = true;
++				return false;
++			}
++			started_ = true;
++		}
++
++		partial_.startFrame(cpu_.colour_.black);
++		next_.store(0, std::memory_order_relaxed);
++		{
++			std::lock_guard<std::mutex> lock(mutex_);
++			src_ = src;
++			dst_ = dst;
++			pending_ = true;
++		}
++		wake_.notify_one();
++		strips(*cpu_.stats_, buffers_[0].data(), src, dst);
++		{
++			std::unique_lock<std::mutex> lock(mutex_);
++			done_.wait(lock, [&] { return !pending_; });
++			src_ = nullptr;
++			dst_ = nullptr;
++		}
++		cpu_.stats_->merge(partial_);
++		return true;
++	}
++
++private:
++	static void *threadMain(void *arg)
++	{
++		auto *worker = static_cast<PreviewWorker *>(arg);
++		pthread_setname_np(pthread_self(), "g9209-preview");
++		worker->loop();
++		return nullptr;
++	}
++
++	void loop()
++	{
++		std::unique_lock<std::mutex> lock(mutex_);
++		for (;;) {
++			wake_.wait(lock, [&] { return stopping_ || pending_; });
++			if (stopping_)
++				return;
++			lock.unlock();
++			strips(partial_, buffers_[1].data(), src_, dst_);
++			lock.lock();
++			pending_ = false;
++			done_.notify_one();
++		}
++	}
++
++	void strips(SwStatsCpu &stats, uint8_t *buffer, const uint8_t *src, uint8_t *dst)
++	{
++		constexpr unsigned int rows = 48;
++		const unsigned int height = cpu_.window_.height;
++		const unsigned int stride = cpu_.inputConfig_.stride;
++		const unsigned int bytes = cpu_.lineBufferLength_;
++		const unsigned int padding = cpu_.lineBufferPadding_;
++		/* This path is restricted to interior, unpacked GRBG10 crops.
++		 * Copy the same neighbours as process2(), including across strip
++		 * boundaries. Each pixel has exactly one writer.
++		 */
++		src += cpu_.window_.y * stride + cpu_.window_.x * 2 - padding;
++		for (;;) {
++			unsigned int first = next_.fetch_add(rows, std::memory_order_relaxed);
++			if (first >= height)
++				return;
++			unsigned int end = std::min(first + rows, height);
++			const uint8_t *p = src + first * stride;
++			std::memcpy(buffer, p - stride, bytes);
++			std::memcpy(buffer + bytes, p, bytes);
++			const uint8_t *lines[3] = { nullptr, buffer + padding,
++						    buffer + bytes + padding };
++			unsigned int index = 2;
++			for (unsigned int y = first; y < end; ++y) {
++				p += stride;
++				uint8_t *next = buffer + index * bytes;
++				std::memcpy(next, p, bytes);
++				lines[0] = lines[1];
++				lines[1] = lines[2];
++				lines[2] = next + padding;
++				index = (index + 1) % 3;
++				if (!(y & 1))
++					stats.processLine0(y, lines);
++				debayerFn fn = y & 1 ? cpu_.debayer1_ : cpu_.debayer0_;
++				(cpu_.*fn)(dst + y * cpu_.outputConfig_.stride, lines);
++			}
++		}
++	}
++
++	DebayerCpu &cpu_;
++	SwStatsCpu partial_;
++	std::vector<uint8_t> buffers_[2];
++	std::atomic<unsigned int> next_{ 0 };
++	pthread_t thread_{};
++	std::mutex mutex_;
++	std::condition_variable wake_, done_;
++	bool started_ = false, unavailable_ = false;
++	bool pending_ = false, stopping_ = false;
++	const uint8_t *src_ = nullptr;
++	uint8_t *dst_ = nullptr;
++};
++
++void DebayerCpu::drain()
++{
++	if (preview_)
++		preview_->stop();
++}
++
++
+ /**
+  * \brief Constructs a DebayerCpu object
+  * \param[in] stats Pointer to the stats object to use
+  * \param[in] s5k2p2 Exclude non-image rows measured on the S5K2P2
+- */
+-DebayerCpu::DebayerCpu(std::unique_ptr<SwStatsCpu> stats, bool s5k2p2)
+-	: stats_(std::move(stats)), s5k2p2_(s5k2p2)
++ * \param[in] parallelPreview Allow split 1080p processing on the two G9209 sensors
++ */
++DebayerCpu::DebayerCpu(std::unique_ptr<SwStatsCpu> stats, bool s5k2p2, bool parallelPreview)
++	: stats_(std::move(stats)), s5k2p2_(s5k2p2), parallelPreview_(parallelPreview)
+ {
+ 	/*
+ 	 * Reading from uncached buffers may be very slow.
+@@ -510,6 +669,7 @@
+ int DebayerCpu::configure(const StreamConfiguration &inputCfg,
+ 			  const std::vector<std::reference_wrapper<StreamConfiguration>> &outputCfgs)
+ {
++	preview_.reset();
+ 	if (getInputConfig(inputCfg.pixelFormat, inputConfig_) != 0)
+ 		return -EINVAL;
+ 
+@@ -570,6 +730,14 @@
+ 	if (enableInputMemcpy_) {
+ 		for (unsigned int i = 0; i <= inputConfig_.patternSize.height; i++)
+ 			lineBuffers_[i].resize(lineBufferLength_);
++	}
++
++	if (parallelPreview_ && inputCfg.pixelFormat == formats::SGRBG10 &&
++	    inputCfg.size == (s5k2p2_ ? Size(2664, 1500) : Size(2608, 1960)) &&
++	    outputCfg.size == Size(1920, 1080) && inputCfg.stride >= 2 * inputCfg.size.width) {
++		auto worker = std::make_unique<PreviewWorker>(*this);
++		if (worker->configure(inputCfg, window_.size()))
++			preview_ = std::move(worker);
+ 	}
+ 
+ 	measuredFrames_ = 0;
+@@ -815,10 +983,14 @@
+ 
+ 	stats_->startFrame(colour_.black);
+ 
+-	if (inputConfig_.patternSize.height == 2)
+-		process2(in.planes()[0].data(), out.planes()[0].data());
+-	else
+-		process4(in.planes()[0].data(), out.planes()[0].data());
++	const uint8_t *src = in.planes()[0].data();
++	uint8_t *dst = out.planes()[0].data();
++	if (inputConfig_.patternSize.height == 2) {
++		if (!preview_ || !preview_->process(src, dst))
++			process2(src, dst);
++	} else {
++		process4(src, dst);
++	}
+ 
+ 	metadata.planes()[0].bytesused = out.planes()[0].size();
+ 
+diff --git a/src/libcamera/software_isp/debayer_cpu.h b/src/libcamera/software_isp/debayer_cpu.h
+--- a/src/libcamera/software_isp/debayer_cpu.h
++++ b/src/libcamera/software_isp/debayer_cpu.h
+@@ -27,7 +27,7 @@
+ class DebayerCpu : public Debayer, public Object
+ {
+ public:
+-	DebayerCpu(std::unique_ptr<SwStatsCpu> stats, bool s5k2p2 = false);
++	DebayerCpu(std::unique_ptr<SwStatsCpu> stats, bool s5k2p2 = false, bool parallelPreview = false);
+ 	~DebayerCpu();
+ 
+ 	int configure(const StreamConfiguration &inputCfg,
+@@ -38,7 +38,7 @@
+ 	strideAndFrameSize(const PixelFormat &outputFormat, const Size &size);
+ 	void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output, DebayerParams params);
+ 	/* A blocking invocation waits behind all previously queued process() calls. */
+-	void drain() {}
++	void drain();
+ 	Signal<FrameBuffer *, int32_t> focusReady;
+ 	SizeRange sizes(PixelFormat inputFormat, const Size &inputSize);
+ 
+@@ -152,6 +152,9 @@
+ 	DebayerOutputConfig outputConfig_;
+ 	std::unique_ptr<SwStatsCpu> stats_;
+ 	const bool s5k2p2_;
++	const bool parallelPreview_;
++	class PreviewWorker;
++	std::unique_ptr<PreviewWorker> preview_;
+ 	std::vector<uint8_t> lineBuffers_[kMaxLineBuffers];
+ 	unsigned int lineBufferLength_;
+ 	unsigned int lineBufferPadding_;
+diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -91,8 +91,9 @@
+ 	}
+ 	stats->statsReady.connect(this, &SoftwareIsp::statsReady);
+ 
+-	debayer_ = std::make_unique<DebayerCpu>(std::move(stats),
+-					        sensor->model() == "s5k2p2");
++	const bool rear = sensor->model() == "s5k2p2";
++	debayer_ = std::make_unique<DebayerCpu>(std::move(stats), rear,
++					        rear || sensor->model() == "s5k4e6");
+ 	debayer_->inputBufferReady.connect(this, &SoftwareIsp::inputReady);
+ 	debayer_->focusReady.connect(this, &SoftwareIsp::focusReady);
+ 	debayer_->outputBufferReady.connect(this, &SoftwareIsp::outputReady);
+diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
+--- a/src/libcamera/software_isp/swstats_cpu.cpp
++++ b/src/libcamera/software_isp/swstats_cpu.cpp
+@@ -374,6 +374,28 @@
+ 	stats_.yHistogram.fill(0);
+ }
+ 
++/* Combine independent strips before calculating focus and publishing
++ * the one per-frame statistics buffer to the IPA.
++ */
++void SwStatsCpu::merge(const SwStatsCpu &other)
++{
++	const auto &part = other.stats_;
++	stats_.sumR_ += part.sumR_;
++	stats_.sumG_ += part.sumG_;
++	stats_.sumB_ += part.sumB_;
++	stats_.awbR += part.awbR;
++	stats_.awbG += part.awbG;
++	stats_.awbB += part.awbB;
++	stats_.awbCount += part.awbCount;
++	stats_.focusEdges += part.focusEdges;
++	stats_.focusEnergy += part.focusEnergy;
++	stats_.focusSamples += part.focusSamples;
++	for (unsigned int i = 0; i < SwIspStats::kYHistogramSize; ++i) {
++		stats_.yHistogram[i] += part.yHistogram[i];
++		stats_.raw10Peaks[i] += part.raw10Peaks[i];
++	}
++}
++
+ /* Same normalized contrast used by AF, scaled to parts per million.
+  * Insufficient light or no usable unclipped pairs carry a score of zero.
+  */
+diff --git a/src/libcamera/software_isp/swstats_cpu.h b/src/libcamera/software_isp/swstats_cpu.h
+--- a/src/libcamera/software_isp/swstats_cpu.h
++++ b/src/libcamera/software_isp/swstats_cpu.h
+@@ -41,6 +41,8 @@
+ 	int configure(const StreamConfiguration &inputCfg);
+ 	void setWindow(const Rectangle &window);
+ 	void enableFocusStats(bool enable) { focusEnabled_ = enable; }
++	bool focusEnabled() const { return focusEnabled_; }
++	void merge(const SwStatsCpu &other);
+ 	void startFrame(int raw10Black = 0);
+ 	void finishFrame(uint32_t frame, uint32_t bufferId);
+ 	int32_t focusFoM() const;

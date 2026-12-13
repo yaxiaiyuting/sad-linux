@@ -1,0 +1,175 @@
+diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
+index 4e6ed1d..0ffc916 100644
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include "debayer_cpu.h"
++#include "g9209_neon.h"
+ 
+ #include <stdlib.h>
+ #include <sys/ioctl.h>
+@@ -148,7 +149,10 @@ void DebayerCpu::debayer10_BGBG_BGR888(uint8_t *dst, const uint8_t *src[])
+ 			if constexpr (addAlphaByte)
+ 				*dst++ = 255;
+ 		};
+-		for (int x = 0; x < (int)window_.width; ++x) {
++		int x = g9209::convertLine<false, addAlphaByte>(
++			colour_, swapRedBlueGains_, dst, prev, curr, next, window_.width);
++		dst += x * (addAlphaByte ? 4 : 3);
++		for (; x < (int)window_.width; ++x) {
+ 			write(curr[x], (prev[x] + curr[x - 1] + curr[x + 1] + next[x]) / 4,
+ 			      (prev[x - 1] + prev[x + 1] + next[x - 1] + next[x + 1]) / 4);
+ 			++x;
+@@ -176,7 +180,10 @@ void DebayerCpu::debayer10_GRGR_BGR888(uint8_t *dst, const uint8_t *src[])
+ 			if constexpr (addAlphaByte)
+ 				*dst++ = 255;
+ 		};
+-		for (int x = 0; x < (int)window_.width; ++x) {
++		int x = g9209::convertLine<true, addAlphaByte>(
++			colour_, swapRedBlueGains_, dst, prev, curr, next, window_.width);
++		dst += x * (addAlphaByte ? 4 : 3);
++		for (; x < (int)window_.width; ++x) {
+ 			write((prev[x] + next[x]) / 2, curr[x], (curr[x - 1] + curr[x + 1]) / 2);
+ 			++x;
+ 			write((prev[x - 1] + prev[x + 1] + next[x - 1] + next[x + 1]) / 4,
+diff --git a/src/libcamera/software_isp/g9209_neon.h b/src/libcamera/software_isp/g9209_neon.h
+new file mode 100644
+index 0000000..0c0946a
+--- /dev/null
++++ b/src/libcamera/software_isp/g9209_neon.h
+@@ -0,0 +1,133 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/* Integer RAW10 interpolation and Q10 colour correction for the SM-G9209. */
++#pragma once
++
++#include <cstring>
++
++#include "libcamera/internal/software_isp/debayer_params.h"
++
++#if defined(__aarch64__) && defined(__ARM_NEON)
++#include <arm_neon.h>
++#endif
++
++namespace libcamera::g9209 {
++
++#if defined(__aarch64__) && defined(__ARM_NEON)
++/* For a bright, nearly neutral highlight, fade only negative corrections.
++ * The product can exceed 16 bits. Keep the same rounding as Raw10Colour.
++ */
++inline uint16x8_t highlight(uint16x8_t signal, uint16x8_t floor, uint16x8_t shoulder)
++{
++	uint16x8_t delta = vqsubq_u16(floor, signal);
++	uint32x4_t lo = vmull_u16(vget_low_u16(delta), vget_low_u16(shoulder));
++	uint32x4_t hi = vmull_high_u16(delta, shoulder);
++	return vaddq_u16(signal, vcombine_u16(vrshrn_n_u32(lo, 7), vrshrn_n_u32(hi, 7)));
++}
++
++inline uint16x8_t transform(int16x8_t r, int16x8_t g, int16x8_t b, const int32_t *m)
++{
++	int32x4_t lo = vmull_n_s16(vget_low_s16(r), m[0]);
++	int32x4_t hi = vmull_high_n_s16(r, m[0]);
++	lo = vmlal_n_s16(lo, vget_low_s16(g), m[1]);
++	hi = vmlal_high_n_s16(hi, g, m[1]);
++	lo = vmlal_n_s16(lo, vget_low_s16(b), m[2]);
++	hi = vmlal_high_n_s16(hi, b, m[2]);
++	return vcombine_u16(vqrshrun_n_s32(lo, 10), vqrshrun_n_s32(hi, 10));
++}
++#endif
++
++/* Return the length of the vectorized prefix. The regular scalar loops
++ * handle the tail and any unsupported input. No extra padding is needed.
++ */
++template<bool greenFirst, bool alpha>
++inline int convertLine(const Raw10Colour &colour, bool swap, uint8_t *dst,
++		       const uint16_t *prev, const uint16_t *curr,
++		       const uint16_t *next, int width)
++{
++	int x = 0;
++#if defined(__aarch64__) && defined(__ARM_NEON)
++	if (!colour.enabled || colour.separateLuts || colour.black < 0 || colour.black > 895)
++		return 0;
++	for (int32_t m : colour.matrix)
++		if (m < INT16_MIN || m > INT16_MAX)
++			return 0;
++
++	const uint16x8_t even = { 65535, 0, 65535, 0, 65535, 0, 65535, 0 };
++	const uint16x8_t black = vdupq_n_u16(colour.black);
++	const uint16x8_t max = vdupq_n_u16(1023);
++	const uint16x8_t knee = vdupq_n_u16(895 - colour.black);
++	const int32_t *matrix = colour.matrix.data();
++	const uint8_t *curve = colour.curve.data();
++	for (; x + 8 <= width; x += 8) {
++		const uint16x8_t c = vld1q_u16(curr + x);
++		const uint16x8_t left = vld1q_u16(curr + x - 1);
++		const uint16x8_t right = vld1q_u16(curr + x + 1);
++		const uint16x8_t up = vld1q_u16(prev + x);
++		const uint16x8_t down = vld1q_u16(next + x);
++		const uint16x8_t ul = vld1q_u16(prev + x - 1);
++		const uint16x8_t ur = vld1q_u16(prev + x + 1);
++		const uint16x8_t dl = vld1q_u16(next + x - 1);
++		const uint16x8_t dr = vld1q_u16(next + x + 1);
++		/* Stop before an invalid group instead of wrapping a 16-bit sum. */
++		const uint16x8_t bits = vorrq_u16(c, vorrq_u16(
++			vorrq_u16(vorrq_u16(left, right), vorrq_u16(up, down)),
++			vorrq_u16(vorrq_u16(ul, ur), vorrq_u16(dl, dr))));
++		if (vmaxvq_u16(bits) > 1023)
++			break;
++
++		uint16x8_t h = vaddq_u16(left, right);
++		uint16x8_t v = vaddq_u16(up, down);
++		const uint16x8_t cross = vshrq_n_u16(vaddq_u16(h, v), 2);
++		const uint16x8_t diag = vshrq_n_u16(vaddq_u16(vaddq_u16(ul, ur),
++							       vaddq_u16(dl, dr)), 2);
++		h = vshrq_n_u16(h, 1);
++		v = vshrq_n_u16(v, 1);
++		uint16x8_t b = greenFirst ? vbslq_u16(even, v, diag) : vbslq_u16(even, c, h);
++		uint16x8_t g = greenFirst ? vbslq_u16(even, c, cross) : vbslq_u16(even, cross, c);
++		uint16x8_t r = greenFirst ? vbslq_u16(even, h, c) : vbslq_u16(even, diag, v);
++		if (swap)
++			std::swap(r, b);
++
++		r = vqsubq_u16(r, black);
++		g = vqsubq_u16(g, black);
++		b = vqsubq_u16(b, black);
++		const uint16x8_t floor = vminq_u16(r, vminq_u16(g, b));
++		auto map = [&](unsigned row) {
++			return transform(vreinterpretq_s16_u16(r), vreinterpretq_s16_u16(g),
++					 vreinterpretq_s16_u16(b), matrix + row);
++		};
++		uint16x8_t blue = map(swap ? 0 : 6);
++		uint16x8_t green = map(3);
++		uint16x8_t red = map(swap ? 6 : 0);
++		const uint16x8_t shoulder = vqsubq_u16(floor, knee);
++		if (vmaxvq_u16(shoulder)) {
++			blue = highlight(blue, floor, shoulder);
++			green = highlight(green, floor, shoulder);
++			red = highlight(red, floor, shoulder);
++		}
++		uint16_t bi[8], gi[8], ri[8];
++		vst1q_u16(bi, vminq_u16(max, vqaddq_u16(blue, black)));
++		vst1q_u16(gi, vminq_u16(max, vqaddq_u16(green, black)));
++		vst1q_u16(ri, vminq_u16(max, vqaddq_u16(red, black)));
++		/* All indices are clamped above. Stage one block before touching
++		 * the output mapping, which may be uncached. */
++		constexpr unsigned int bytes = alpha ? 4 : 3;
++		uint8_t pixels[8 * bytes];
++#if defined(__GNUC__) && !defined(__clang__)
++#pragma GCC unroll 8
++#endif
++		for (int i = 0; i < 8; ++i) {
++			pixels[i * bytes] = curve[bi[i]];
++			pixels[i * bytes + 1] = curve[gi[i]];
++			pixels[i * bytes + 2] = curve[ri[i]];
++			if constexpr (alpha)
++				pixels[i * bytes + 3] = 255;
++		}
++		std::memcpy(dst, pixels, sizeof(pixels));
++		dst += sizeof(pixels);
++	}
++#endif
++	return x;
++}
++
++} /* namespace libcamera::g9209 */

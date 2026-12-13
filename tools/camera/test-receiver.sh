@@ -9,7 +9,7 @@ trap 'rm -rf "$work"' EXIT
 grep '^#define ' "$1" > "$work/registers.h"
 for name in cam_slot_queue cam_finish_frame cam_irq cam_flite_reset cam_rear_clocks \
             cam_check_phy_state cam_phy_enable cam_receiver_enable \
-            cam_csi_start cam_csi_stop cam_prepare_rear cam_check_packets \
+            cam_csi_expected_version cam_csi_start cam_csi_stop cam_prepare_rear cam_check_packets \
             cam_rear_mmu_idle cam_set_mmu cam_restore_mmu cam_rear_dma_mapping \
             cam_rear_dma_span cam_rear_check cam_hw_stop; do
     sed -n "/^static .* $name(/,/^}$/p" "$1" >> "$work/functions.h"
@@ -23,3 +23,10 @@ for name in lens_read lens_write ois_write g9209_ois_stop g9209_ois_enable g9209
 done
 "${HOSTCC:-cc}" -std=gnu11 -O2 -Wall -Wextra -Werror -I"$work" "$root/test-lens.c" -o "$work/test-lens"
 "$work/test-lens"
+board="$root/../../drivers/camera/g9209-camera-board.c"
+grep '^#define C2_' "$board" > "$work/companion.h"
+for name in comp_upload_byte comp_upload_packet; do
+    sed -n "/^static int $name(/,/^}$/p" "$board" >> "$work/companion.h"
+done
+"${HOSTCC:-cc}" -std=gnu11 -O2 -Wall -Wextra -Werror -I"$work" "$root/test-companion.c" -o "$work/test-companion"
+"$work/test-companion"

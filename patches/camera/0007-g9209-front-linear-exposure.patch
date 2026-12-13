@@ -1,0 +1,57 @@
+Subject: [PATCH] media: s5k4e6: keep both EVT1 integration and gain banks in sync
+
+The two standard linear modes use paired exposure and analogue gain
+registers. Keep both green phases at the same integration and gain.
+
+diff --git a/drivers/media/i2c/s5k4e6.c b/drivers/media/i2c/s5k4e6.c
+--- a/drivers/media/i2c/s5k4e6.c
++++ b/drivers/media/i2c/s5k4e6.c
+@@ -27,6 +27,8 @@
+ #define S5K4E6_REG_GROUP_HOLD	CCI_REG8(0x0104)
+ #define S5K4E6_REG_EXPOSURE	CCI_REG16(0x0202)
+ #define S5K4E6_REG_GAIN		CCI_REG16(0x0204)
++#define S5K4E6_REG_EXPOSURE_ALT	CCI_REG16(0x021e)
++#define S5K4E6_REG_GAIN_ALT	CCI_REG16(0x0220)
+ #define S5K4E6_REG_VTS		CCI_REG16(0x0340)
+ #define S5K4E6_REG_PAGE		CCI_REG16(0x6028)
+ #define S5K4E6_REG_BURST		CCI_REG16(0x6004)
+@@ -176,6 +178,25 @@
+ 	return ret;
+ }
+ 
++/*
++ * EVT1 leaves a second integration time of 1020 lines in the mode table.
++ * In linear mode both banks must track the same controls. Updating just
++ * 0x0202 leaves one green phase at the mode table's integration time.
++ */
++static int s5k4e6_write_pair(struct s5k4e6 *sensor, u32 reg, u32 alt, u16 value)
++{
++	int ret = 0;
++	int release;
++
++	cci_write(sensor->regmap, S5K4E6_REG_GROUP_HOLD, 1, &ret);
++	cci_write(sensor->regmap, reg, value, &ret);
++	cci_write(sensor->regmap, alt, value, &ret);
++	/* Attempt release even when a previous transfer failed. */
++	release = cci_write(sensor->regmap, S5K4E6_REG_GROUP_HOLD, 0, NULL);
++
++	return ret ?: release;
++}
++
+ static int s5k4e6_set_ctrl(struct v4l2_ctrl *ctrl)
+ {
+ 	struct s5k4e6 *sensor = container_of(ctrl->handler, struct s5k4e6, ctrls);
+@@ -199,9 +220,11 @@
+ 	case V4L2_CID_VBLANK:
+ 		return cci_write(sensor->regmap, S5K4E6_REG_VTS, vts, NULL);
+ 	case V4L2_CID_EXPOSURE:
+-		return cci_write(sensor->regmap, S5K4E6_REG_EXPOSURE, ctrl->val, NULL);
++		return s5k4e6_write_pair(sensor, S5K4E6_REG_EXPOSURE,
++					 S5K4E6_REG_EXPOSURE_ALT, ctrl->val);
+ 	case V4L2_CID_ANALOGUE_GAIN:
+-		return cci_write(sensor->regmap, S5K4E6_REG_GAIN, ctrl->val, NULL);
++		return s5k4e6_write_pair(sensor, S5K4E6_REG_GAIN,
++					 S5K4E6_REG_GAIN_ALT, ctrl->val);
+ 	default:
+ 		return -EINVAL;
+ 	}

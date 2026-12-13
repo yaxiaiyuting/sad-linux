@@ -1,0 +1,183 @@
+diff --git a/drivers/pci/controller/dwc/pci-exynos7420.c b/drivers/pci/controller/dwc/pci-exynos7420.c
+--- a/drivers/pci/controller/dwc/pci-exynos7420.c
++++ b/drivers/pci/controller/dwc/pci-exynos7420.c
+@@ -29,6 +29,7 @@
+ #include <linux/interrupt.h>
+ #include <linux/irqreturn.h>
+ #include <linux/kernel.h>
++#include <linux/ktime.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/of.h>
+ #include <linux/module.h>
+@@ -153,9 +154,30 @@
+ 	{ .id = "sclk_phy_26m" },
+ };
+ 
++/* Reuse existing reads only. All intervals use CLOCK_MONOTONIC. */
++struct exynos7420_dbi_sample {
++	u64 start;
++	u64 end;
++	u32 value;
++};
++
++struct exynos7420_dbi_edge {
++	struct exynos7420_dbi_sample before;
++	struct exynos7420_dbi_sample ones;
++	struct exynos7420_dbi_sample after;
++};
++
++struct exynos7420_dbi_history {
++	struct exynos7420_dbi_edge id;
++	struct exynos7420_dbi_edge atu;
++	struct exynos7420_dbi_edge msi;
++	bool enabled;
++};
++
+ /**
+  * struct exynos7420_pcie - Exynos7420 PCIe RC private data
+  * @pci: DesignWare PCIe core
++ * @history: cached Wi-Fi observations, protected by dbi_lock
+  * @elbi_base: ELBI (link/interrupt) registers
+  * @phy_base: combo PHY registers
+  * @block_base: SYSREG block holding PHY refclk/reset controls
+@@ -199,6 +221,7 @@
+ 	struct pinctrl *pinctrl;
+ 	struct pinctrl_state *pinctrl_default;
+ 	struct pinctrl_state *pinctrl_reset;
++	struct exynos7420_dbi_history history;
+ };
+ 
+ static inline struct exynos7420_pcie *to_exynos7420_pcie(struct dw_pcie *pci)
+@@ -228,17 +251,124 @@
+ 	}
+ }
+ 
++/*
++ * All ones is a register value, not a link-down verdict. In particular,
++ * MSI status can have every bit set. Preserve the first observation, not
++ * just the current state, even if the aperture becomes readable again.
++ */
++static void exynos7420_dbi_record(struct exynos7420_dbi_edge *edge,
++				  u64 start, u64 end, u32 val)
++{
++	struct exynos7420_dbi_sample sample = { start, end, val };
++
++	if (!edge->ones.start) {
++		if (val == U32_MAX)
++			edge->ones = sample;
++		else
++			edge->before = sample;
++	} else if (!edge->after.start && val != U32_MAX) {
++		edge->after = sample;
++	}
++}
++
++static struct exynos7420_dbi_edge *
++exynos7420_dbi_target(struct exynos7420_pcie *ep, void __iomem *base,
++		      u32 reg, size_t size)
++{
++	struct dw_pcie *pci = &ep->pci;
++
++	if (!ep->history.enabled || size != 4)
++		return NULL;
++
++	if (base == pci->dbi_base) {
++		if (reg == PCI_VENDOR_ID)
++			return &ep->history.id;
++		if (reg == PCIE_MSI_INTR0_STATUS)
++			return &ep->history.msi;
++	} else if (!dw_pcie_cap_is(pci, IATU_UNROLL) && base == pci->atu_base &&
++		   pci->atu_base == pci->dbi_base + ATU_VIEWPORT_BASE &&
++		   reg == ATU_REGION_CTRL2) {
++		return &ep->history.atu;
++	}
++	return NULL;
++}
++
++static int exynos7420_dbi_emit(char *buf, int at, const char *name,
++			       const struct exynos7420_dbi_edge *edge)
++{
++	return sysfs_emit_at(buf, at, "%s %llu %llu %08x %llu %llu %llu %llu %08x\n",
++			     name, edge->before.start, edge->before.end,
++			     edge->before.value, edge->ones.start, edge->ones.end,
++			     edge->after.start, edge->after.end, edge->after.value);
++}
++
++static ssize_t wifi_dbi_history_show(struct device *dev,
++				     struct device_attribute *attr, char *buf)
++{
++	struct exynos7420_pcie *ep = dev_get_drvdata(dev);
++	struct exynos7420_dbi_history history;
++	unsigned long flags;
++	int at;
++
++	/* A reader must never initiate a hardware transaction. */
++	raw_spin_lock_irqsave(&ep->dbi_lock, flags);
++	history = ep->history;
++	raw_spin_unlock_irqrestore(&ep->dbi_lock, flags);
++
++	at = sysfs_emit(buf, "v1 monotonic_ns\n");
++	at += exynos7420_dbi_emit(buf, at, "id", &history.id);
++	at += exynos7420_dbi_emit(buf, at, "atu", &history.atu);
++	at += exynos7420_dbi_emit(buf, at, "msi", &history.msi);
++	return at;
++}
++static DEVICE_ATTR_ADMIN_RO(wifi_dbi_history);
++
++static struct attribute *exynos7420_wifi_attrs[] = {
++	&dev_attr_wifi_dbi_history.attr,
++	NULL,
++};
++static const struct attribute_group exynos7420_wifi_group = {
++	.attrs = exynos7420_wifi_attrs,
++};
++
++static void exynos7420_dbi_history_init(struct exynos7420_pcie *ep)
++{
++	struct device *dev = ep->pci.dev;
++	unsigned long flags;
++	int ret;
++
++	if (ep->ch_num != 1 || !dw_pcie_cap_is(&ep->pci, CHECK_CFG_ATU))
++		return;
++
++	ret = devm_device_add_group(dev, &exynos7420_wifi_group);
++	if (ret) {
++		dev_warn(dev, "Wi-Fi DBI history unavailable: %d\n", ret);
++		return;
++	}
++
++	raw_spin_lock_irqsave(&ep->dbi_lock, flags);
++	ep->history.enabled = true;
++	raw_spin_unlock_irqrestore(&ep->dbi_lock, flags);
++}
++
+ static u32 exynos7420_pcie_read_dbi(struct dw_pcie *pci, void __iomem *base,
+ 				    u32 reg, size_t size)
+ {
+ 	struct exynos7420_pcie *ep = to_exynos7420_pcie(pci);
++	struct exynos7420_dbi_edge *edge;
+ 	unsigned long flags;
++	u64 start = 0;
+ 	u32 val = 0;
+ 
+ 	raw_spin_lock_irqsave(&ep->dbi_lock, flags);
++	edge = exynos7420_dbi_target(ep, base, reg, size);
++	if (edge)
++		start = ktime_get_ns();
+ 	exynos7420_pcie_dbi_prepare(ep, true);
+ 	dw_pcie_read(base + reg, size, &val);
+ 	exynos7420_pcie_dbi_prepare(ep, false);
++	if (edge)
++		exynos7420_dbi_record(edge, start, ktime_get_ns(), val);
+ 	raw_spin_unlock_irqrestore(&ep->dbi_lock, flags);
+ 
+ 	return val;
+@@ -874,6 +1004,7 @@
+ 	}
+ 
+ 	platform_set_drvdata(pdev, ep);
++	exynos7420_dbi_history_init(ep);
+ 	dev_info(dev, "exynos7420 PCIe host ready\n");
+ 
+ 	return 0;

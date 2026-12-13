@@ -71,7 +71,9 @@ curl -L -o linux-7.4-rc5.tar.gz https://codeload.github.com/torvalds/linux/tar.g
 
 ## SM-G9209 前后摄与 GNOME 相机
 
-前摄基线已经在真机出帧。后摄已验证 73C2 启动和 S5K2P2 两档帧计数，DMA 取流仍待排障。双摄候选模块、色彩管理、分步诊断和验收记录见 [摄像头适配说明](../drivers/camera/README.md)。以下 BOOT 构建步骤只描述已验证的前摄基线。
+12 月 13 日当前使用 #17。[启动镜像与收尾](../docs/WiFi第二次失联-静默断链取证-20261211.md#诊断内核与收尾) · [前摄曝光与实机交接](../docs/SM-G9209-后摄性能与外设网络复查-20261212.md#前摄曝光与实机交接) · [手机清单](linux-7.4-rc5-g9209-camera-build/wifi-diagnostic-20261213-0641/front-ae/phone.sha256)
+
+前后摄已在 #16 真机完成 DMA 取流、预览和拍照。双摄模块、色彩管理、GNOME 切换诊断和验收记录见 [摄像头适配说明](../drivers/camera/README.md)。以下 BOOT 构建步骤只描述已验证的前摄基线。
 
 ### 构建
 
@@ -106,7 +108,15 @@ python3 tools/g9209-camera-firmware.py --rear /path/to/fimc_is_fw2_2p2.bin out/r
 
 将 [udmabuf 权限规则](../rootfs/camera/70-g9209-camera.rules) 装到设备的 `/etc/udev/rules.d/`。将同一份 [libcamera 服务配置](../rootfs/camera/50-g9209-libcamera.conf) 装到 `/etc/systemd/user/pipewire.service.d/` 和 `/etc/systemd/user/wireplumber.service.d/`，然后在桌面会话内重新加载 systemd 用户配置并重启两个服务。WirePlumber 枚举摄像头，PipeWire 打开相同的 libcamera 设备并运行经签名验证的 SoftISP。触控复位使用 [更新后的触控脚本](../rootfs/touch-power/g9209-touch-power.sh)，因为新增 I²C 总线可能改变 STMFTS 的总线编号。
 
-双摄候选还提供 [可选的 sRGB 服务配置](../rootfs/camera/60-g9209-camera-srgb.conf)，配套使用独立构建的 PipeWire 1.4.2 摄像头插件。ARM64 模拟已验证色彩声明、六种 RGB 排列和事件队列，主机 GStreamer 已用合成图验证 JPEG 方向和色块。设备恢复后须先检查旧故障日志，再验证四档时序、前后摄取流、桌面切换和成片。构建步骤及色卡、防抖对照方法见 [双摄验收记录](../drivers/camera/README.md)。
+双摄候选还提供 [可选的 sRGB 服务配置](../rootfs/camera/60-g9209-camera-srgb.conf)，配套使用独立构建的 PipeWire 1.4.2 摄像头插件。ARM64 模拟已验证色彩声明、六种 RGB 排列和事件队列，主机 GStreamer 已用合成图验证 JPEG 方向和色块。SM-G9209 的 #16 内核已完成四档时序、前后摄取流及 Snapshot 前后切换。临时试验中两路 JPEG 均重开成功并通过方向检查。构建步骤及色卡、防抖对照方法见 [双摄验收记录](../drivers/camera/README.md)。
+
+### 2026-12-12 真实桌面复测
+
+#16 在 07:48 UTC 的安装由 [12 月 11 日 libcamera、签名 IPA 和调校](linux-7.4-rc5-g9209-camera-build/camera-wifi-20261211-2105/) 加上 [12 月 12 日的 modules4-front、spa2 和 Snapshot 专用 JPEG 插件](linux-7.4-rc5-g9209-camera-build/camera-gnome-20261212-0122/) 组成。前摄两组曝光和增益已同步，两档共 6 组实测中，绿色相位中位数最多相差 1 级。后摄增加 73C2 快速写入与首帧前取消的排空检查。手机 GNOME Wayland 中文界面从前摄起步连续切换六次，三次切到后摄的首缓冲为 2.08–2.18 秒。两路 GNOME JPEG 均已实测可写入 sRGB ICC。冷启动延迟、窗口激活和 GPU 故障仍需现场复核。[测试范围、安装与回退](../drivers/camera/README.md#wayland-真机验收)
+
+### 2026-12-12 后摄预览提速和 Wi-Fi 失联复查
+
+12:29 UTC 用 [NEON 版 libcamera 及配套签名](linux-7.4-rc5-g9209-camera-build/camera-peripherals-20261212-1114/release/) 替换了上述版本中的两个文件。1080p 后摄从约 14 提升到 22 帧/秒，前摄约 22 帧/秒。USB 默认路由和无线恢复脚本也有更新。18:29 UTC 换用[修正后摄边缘的版本](linux-7.4-rc5-g9209-camera-build/camera-incident-20261212-1812/colour/)，18:46 UTC 更新[暗角诊断工具](linux-7.4-rc5-g9209-camera-build/camera-incident-20261212-1812/flat/)。18:56 UTC 更新失联取证脚本。23:47 UTC 装入[双摄 1080p 分行处理](linux-7.4-rc5-g9209-camera-build/camera-field-20261212-2315/package/)，两路接近 30 帧/秒。12 月 13 日 00:06 UTC 启用[双摄空闲规则](../device-config/65-g9209-camera-idle.conf)。使用[12 月 13 日 04:48 UTC 的 78 项清单](linux-7.4-rc5-g9209-camera-build/camera-field-20261213-0421/recovery/phone.sha256)核对手机文件。[后摄、外设、网络证据及当前限制](../docs/SM-G9209-后摄性能与外设网络复查-20261212.md)
 
 ### 前摄基线实机结果
 
@@ -117,4 +127,4 @@ python3 tools/g9209-camera-firmware.py --rear /path/to/fimc_is_fw2_2p2.bin out/r
 | GNOME Snapshot 48.0.1 | PipeWire 前摄到应用的链路处于 `active`，协商 1920×1080 RGBA、30 fps。真机中断计数增长，SoftISP 确认完成帧处理 |
 | 板级回归 | 20 路 S2MPB02 稳压器及 3 条摄像头 I²C 总线注册，Wayland 会话已启动，STMFTS 控制器读取及基带服务检查通过 |
 
-前摄接收链使用 CSIS v3.4。CSIS1 与 BNS_B 分别由 CC PLL 提供约 177.33 MHz 与 532 MHz，避免原选钟下观察到的 FLITE FIFO 溢出。前摄启动时仅操作独立的 M0S2，并在捕获期间旁路摄像头 SYSMMU，停止时恢复其状态。后摄的 CSIS0/FLITE0、自动对焦、防抖和双摄色彩仍待实机验收。
+前摄接收链使用 CSIS v3.4。CSIS1 与 BNS_B 分别由 CC PLL 提供约 177.33 MHz 与 532 MHz，避免原选钟下观察到的 FLITE FIFO 溢出。前摄启动时仅操作独立的 M0S2，并在捕获期间旁路摄像头 SYSMMU，停止时恢复其状态。后摄已通过 CSIS0/FLITE0、双档 RAW10 与 SoftISP 实机验收。自动对焦成片、光学防抖与双摄色彩仍需受控场景实测。
