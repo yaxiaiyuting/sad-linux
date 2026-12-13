@@ -23,6 +23,8 @@ NetworkManager-CMCC-YKPt-5G.nmconnection        含 cloned-mac-address=permanent
 
 ### USB 与无线恢复
 
+12 月 13 日 #17 再次失联。USB 出网已核验。仓库里的 g9209-wifi-pcie-tune.sh 现通过 PCI 核心接口调节链路，按设备拓扑和中断号识别 Wi-Fi，遇到 P 告警直接跳过。它与 #18 内核候选分别测试，两者均未装机。详见[本次证据与离线测试](../docs/SM-G9209-WiFi失联与连接状态滞后-20261213.md)。
+
 #17 启动时 20 文件会被重建，部署仓库中的 20-usb0-static.network 时用上表的 10 文件名，让 networkd 优先匹配。原 20 文件保留。#17 的额外 PCIe 诊断采样已按用户要求停用。[部署、验证与回退](../docs/WiFi第二次失联-静默断链取证-20261211.md#诊断内核与收尾)
 
 USB 的直连地址保持为 `192.168.42.2/24`。手机默认路由按 Wi-Fi 600、USB 700、蜂窝 800 的顺序选择。在电脑支持 USB 转发时，Wi-Fi 路由撤销后可经 USB 出网。仅有 USB 链路并不保证电脑提供转发。

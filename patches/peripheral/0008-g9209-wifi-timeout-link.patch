@@ -1,0 +1,341 @@
+diff --git a/include/linux/soc/samsung/exynos7420-wifi.h b/include/linux/soc/samsung/exynos7420-wifi.h
+new file mode 100644
+--- /dev/null
++++ b/include/linux/soc/samsung/exynos7420-wifi.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __LINUX_SOC_EXYNOS7420_WIFI_H
++#define __LINUX_SOC_EXYNOS7420_WIFI_H
++
++#include <linux/types.h>
++
++struct device;
++
++/* Board-local hook. The caller and the host are built into the same image. */
++bool exynos7420_wifi_timeout(struct device *dev, u32 cmd);
++
++#endif
+diff --git a/drivers/pci/controller/dwc/pci-exynos7420.c b/drivers/pci/controller/dwc/pci-exynos7420.c
+--- a/drivers/pci/controller/dwc/pci-exynos7420.c
++++ b/drivers/pci/controller/dwc/pci-exynos7420.c
+@@ -37,6 +37,7 @@
+ #include <linux/pci.h>
+ #include <linux/pinctrl/consumer.h>
+ #include <linux/platform_device.h>
++#include <linux/soc/samsung/exynos7420-wifi.h>
+ 
+ #include "pcie-designware.h"
+ 
+@@ -169,7 +170,18 @@
+ 	struct exynos7420_dbi_sample after;
+ };
+ 
++/* All fields protected by dbi_lock, including the before-W1C IRQ sample. */
++struct exynos7420_wifi_event {
++	u64 irq_ns;
++	u64 first_bad_ns;
++	u64 confirmed_ns;
++	u32 pulse;
++	u32 level;
++	u32 special;
++};
++
+ struct exynos7420_dbi_history {
++	struct exynos7420_wifi_event wifi;
+ 	struct dw_pcie_cfg_id prev_id;
+ 	struct dw_pcie_cfg_id wait_id;
+ 	struct dw_pcie_cfg_id bad_id;
+@@ -406,6 +418,42 @@
+ 	raw_spin_unlock_irqrestore(&ep->dbi_lock, flags);
+ }
+ 
++/*
++ * Use existing root ID reads only. The userspace watchdog repeats a failed
++ * read after 250 ms. Reject unrelated or stale failures and any intervening
++ * successful read or controller interrupt, even an interrupt without MSI.
++ */
++static void exynos7420_record_id(struct exynos7420_wifi_event *e, u64 now, u32 id)
++{
++	if (id != U32_MAX) {
++		e->first_bad_ns = 0;
++		e->confirmed_ns = 0;
++	} else if (!e->first_bad_ns || now - e->first_bad_ns > 2 * NSEC_PER_SEC) {
++		e->first_bad_ns = now;
++		e->confirmed_ns = 0;
++	} else if (now - e->first_bad_ns >= 200 * NSEC_PER_MSEC) {
++		e->confirmed_ns = now;
++	}
++}
++
++static void exynos7420_record_irq(struct exynos7420_wifi_event *e, u64 now,
++				  u32 pulse, u32 level, u32 special)
++{
++	e->irq_ns = now;
++	e->pulse = pulse;
++	e->level = level;
++	e->special = special;
++	e->first_bad_ns = 0;
++	e->confirmed_ns = 0;
++}
++
++static bool exynos7420_wifi_pair(const struct exynos7420_wifi_event *e, u64 now)
++{
++	return e->confirmed_ns && e->irq_ns && e->irq_ns < e->first_bad_ns &&
++	       now >= e->confirmed_ns && now - e->confirmed_ns <= 30 * NSEC_PER_SEC &&
++	       now - e->irq_ns >= 2 * NSEC_PER_SEC;
++}
++
+ static u32 exynos7420_pcie_read_dbi(struct dw_pcie *pci, void __iomem *base,
+ 				    u32 reg, size_t size)
+ {
+@@ -422,8 +470,13 @@
+ 	exynos7420_pcie_dbi_prepare(ep, true);
+ 	dw_pcie_read(base + reg, size, &val);
+ 	exynos7420_pcie_dbi_prepare(ep, false);
+-	if (edge)
+-		exynos7420_dbi_record(edge, start, ktime_get_ns(), val);
++	if (edge) {
++		u64 end = ktime_get_ns();
++
++		exynos7420_dbi_record(edge, start, end, val);
++		if (edge == &ep->history.id)
++			exynos7420_record_id(&ep->history.wifi, end, val);
++	}
+ 	raw_spin_unlock_irqrestore(&ep->dbi_lock, flags);
+ 
+ 	return val;
+@@ -448,19 +501,17 @@
+  * endpoint, repeating the DBI transaction, or acknowledging a status bit.
+  * Access only the sideband resources already owned by this driver.
+  */
+-static void exynos7420_wifi_first_bad_id(struct exynos7420_pcie *ep)
++static u32 exynos7420_wifi_snapshot(struct exynos7420_pcie *ep, bool timeout)
+ {
+ 	void __iomem *g = ep->gates_base;
+ 	void __iomem *elbi = ep->elbi_base;
+ 	u32 pmu, qch, ac, pc, s11, s12, s13;
+-	u32 special, mask, pulse, level, link, state;
+-
+-	if (ep->ch_num != 1 || test_and_set_bit(0, &ep->wifi_loss_seen))
+-		return;
++	u32 special = U32_MAX, mask, pulse, level, link, state;
++	const char *cause = timeout ? "timeout" : "root ID all ones";
+ 
+ 	if (!g || !ep->cmu_base || !ep->pmu_base) {
+-		dev_warn(ep->pci.dev, "Wi-Fi root ID all ones, no clock snapshot\n");
+-		return;
++		dev_warn(ep->pci.dev, "Wi-Fi %s, no clock snapshot\n", cause);
++		return U32_MAX;
+ 	}
+ 
+ 	pmu = readl(ep->pmu_base);
+@@ -488,12 +539,22 @@
+ 	link = readl(elbi + EXYNOS7420_PCIE_ELBI_RDLH_LINKUP);
+ 	state = readl(elbi + EXYNOS7420_WIFI_DSTATE);
+ 	dev_warn(ep->pci.dev,
+-		 "Wi-Fi loss ELBI special=%#x en_special=%#x pulse=%#x level=%#x link=%#x dstate=%#x\n",
+-		 special, mask, pulse, level, link, state);
++		 "Wi-Fi %s ELBI special=%#x en_special=%#x pulse=%#x level=%#x link=%#x dstate=%#x\n",
++		 timeout ? "timeout" : "loss", special, mask, pulse, level, link, state);
++	if (level == U32_MAX || link == U32_MAX || mask == U32_MAX ||
++	    pulse == U32_MAX || state == U32_MAX)
++		special = U32_MAX;
+ clocks:
+ 	dev_warn(ep->pci.dev,
+-		 "Wi-Fi root ID all ones pmu=%#x qch=%#x ac=%#x pc=%#x sclk=%#x/%#x/%#x\n",
+-		 pmu, qch, ac, pc, s11, s12, s13);
++		 "Wi-Fi %s pmu=%#x qch=%#x ac=%#x pc=%#x sclk=%#x/%#x/%#x\n",
++		 cause, pmu, qch, ac, pc, s11, s12, s13);
++	return special;
++}
++
++static void exynos7420_wifi_first_bad_id(struct exynos7420_pcie *ep)
++{
++	if (ep->ch_num == 1 && !test_and_set_bit(0, &ep->wifi_loss_seen))
++		exynos7420_wifi_snapshot(ep, false);
+ }
+ 
+ static int exynos7420_pcie_rd_own_conf(struct pci_bus *bus, unsigned int devfn,
+@@ -795,15 +856,23 @@
+ {
+ 	struct exynos7420_pcie *ep = arg;
+ 	struct dw_pcie_rp *pp = &ep->pci.pp;
+-	u32 val;
+-
+-	val = readl(ep->elbi_base + EXYNOS7420_PCIE_IRQ_PULSE);
+-	writel(val, ep->elbi_base + EXYNOS7420_PCIE_IRQ_PULSE);
+-
+-	val = readl(ep->elbi_base + EXYNOS7420_PCIE_IRQ_LEVEL);
+-	writel(val, ep->elbi_base + EXYNOS7420_PCIE_IRQ_LEVEL);
++	u32 pulse, level, val;
++
++	pulse = readl(ep->elbi_base + EXYNOS7420_PCIE_IRQ_PULSE);
++	writel(pulse, ep->elbi_base + EXYNOS7420_PCIE_IRQ_PULSE);
++
++	level = readl(ep->elbi_base + EXYNOS7420_PCIE_IRQ_LEVEL);
++	writel(level, ep->elbi_base + EXYNOS7420_PCIE_IRQ_LEVEL);
+ 
+ 	val = readl(ep->elbi_base + EXYNOS7420_PCIE_IRQ_SPECIAL);
++	if (ep->ch_num == 1) {
++		struct exynos7420_wifi_event *e = &ep->history.wifi;
++		unsigned long flags;
++
++		raw_spin_lock_irqsave(&ep->dbi_lock, flags);
++		exynos7420_record_irq(e, ktime_get_ns(), pulse, level, val);
++		raw_spin_unlock_irqrestore(&ep->dbi_lock, flags);
++	}
+ 	if (val & EXYNOS7420_PCIE_IRQ_LINK_DOWN)
+ 		dev_info_ratelimited(ep->pci.dev, "PCIe link down event\n");
+ 	writel(val, ep->elbi_base + EXYNOS7420_PCIE_IRQ_SPECIAL);
+@@ -1163,5 +1232,58 @@
+ };
+ module_platform_driver(exynos7420_pcie_driver);
+ 
++/*
++ * Called after an actual MSGBUF timeout. No PCI transactions, no firmware
++ * calls, no reset and no IRQ changes. Sample once at the first timeout and
++ * again on fresh confirmation from the independent ID watchdog.
++ */
++bool exynos7420_wifi_timeout(struct device *dev, u32 cmd)
++{
++	struct exynos7420_wifi_event e;
++	struct exynos7420_pcie *ep;
++	struct pci_host_bridge *host;
++	struct pci_dev *pdev;
++	unsigned long flags;
++	u64 now, last_msi;
++	u32 special;
++	bool pair;
++
++	if (!dev_is_pci(dev) || !of_machine_is_compatible("samsung,zeroflte"))
++		return false;
++	pdev = to_pci_dev(dev);
++	if (pdev->vendor != PCI_VENDOR_ID_BROADCOM || pdev->device != 0x43e9)
++		return false;
++	host = pci_find_host_bridge(pdev->bus);
++	if (!host || !host->dev.parent ||
++	    host->dev.parent->driver != &exynos7420_pcie_driver.driver)
++		return false;
++	ep = dev_get_drvdata(host->dev.parent);
++	if (!ep || ep->ch_num != 1 || ep->pci.pp.bridge != host)
++		return false;
++
++	raw_spin_lock_irqsave(&ep->dbi_lock, flags);
++	e = ep->history.wifi;
++	last_msi = ep->history.msi.before.end;
++	now = ktime_get_ns();
++	raw_spin_unlock_irqrestore(&ep->dbi_lock, flags);
++	pair = exynos7420_wifi_pair(&e, now);
++	if (test_and_set_bit(1, &ep->wifi_loss_seen) && !pair)
++		return false;
++
++	dev_warn(dev, "Wi-Fi timeout cmd=%u now_ns=%llu irq_ns=%llu msi_ns=%llu pair_ns=%llu last_irq=%#x/%#x/%#x\n",
++		 cmd, now, e.irq_ns, last_msi, e.confirmed_ns, e.pulse, e.level, e.special);
++	special = exynos7420_wifi_snapshot(ep, true);
++	if (!pair || special == U32_MAX || !(special & EXYNOS7420_PCIE_IRQ_LINK_DOWN))
++		return false;
++
++	/* An IRQ or a successful root read during the snapshot vetoes it. */
++	raw_spin_lock_irqsave(&ep->dbi_lock, flags);
++	pair = ep->history.wifi.confirmed_ns == e.confirmed_ns &&
++	       ep->history.wifi.irq_ns == e.irq_ns &&
++	       ep->history.msi.before.end == last_msi;
++	raw_spin_unlock_irqrestore(&ep->dbi_lock, flags);
++	return pair && last_msi && last_msi < e.first_bad_ns;
++}
++
+ MODULE_DESCRIPTION("Samsung Exynos7420 PCIe host controller driver");
+ MODULE_LICENSE("GPL v2");
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/msgbuf.c
+@@ -11,6 +11,7 @@
+ #include <linux/types.h>
+ #include <linux/netdevice.h>
+ #include <linux/etherdevice.h>
++#include <linux/soc/samsung/exynos7420-wifi.h>
+ 
+ #include <brcmu_utils.h>
+ #include <brcmu_wifi.h>
+@@ -21,6 +22,7 @@
+ #include "msgbuf.h"
+ #include "commonring.h"
+ #include "flowring.h"
++#include "fwil.h"
+ #include "bus.h"
+ #include "tracepoint.h"
+ 
+@@ -508,6 +510,10 @@
+ 	timeout = brcmf_msgbuf_ioctl_resp_wait(msgbuf);
+ 	if (!timeout) {
+ 		bphy_err(drvr, "Timeout on response for query command\n");
++		if (IS_BUILTIN(CONFIG_PCI_EXYNOS7420) && IS_BUILTIN(CONFIG_BRCMFMAC) &&
++		    exynos7420_wifi_timeout(drvr->bus_if->dev, cmd) &&
++		    cmd == BRCMF_C_GET_ASSOCLIST)
++			return -ENOLINK;
+ 		return -EIO;
+ 	}
+ 
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/cfg80211.c
+@@ -1743,12 +1743,12 @@
+ 	return brcmf_set_wsec(ifp, pmk_data, pmk_len, 0);
+ }
+ 
+-static void brcmf_link_down(struct brcmf_cfg80211_vif *vif, u16 reason,
+-			    bool locally_generated)
++static void __brcmf_link_down(struct brcmf_cfg80211_vif *vif, u16 reason,
++			      bool locally_generated, bool local_only)
+ {
+ 	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(vif->wdev.wiphy);
+ 	struct brcmf_pub *drvr = cfg->pub;
+-	bool bus_up = drvr->bus_if->state == BRCMF_BUS_UP;
++	bool bus_up = !local_only && drvr->bus_if->state == BRCMF_BUS_UP;
+ 	s32 err = 0;
+ 
+ 	brcmf_dbg(TRACE, "Enter\n");
+@@ -1772,13 +1772,20 @@
+ 	clear_bit(BRCMF_VIF_STATUS_EAP_SUCCESS, &vif->sme_state);
+ 	clear_bit(BRCMF_VIF_STATUS_ASSOC_SUCCESS, &vif->sme_state);
+ 	clear_bit(BRCMF_SCAN_STATUS_SUPPRESS, &cfg->scan_status);
+-	brcmf_btcoex_set_mode(vif, BRCMF_BTCOEX_ENABLED, 0);
++	if (!local_only)
++		brcmf_btcoex_set_mode(vif, BRCMF_BTCOEX_ENABLED, 0);
+ 	if (vif->profile.use_fwsup != BRCMF_PROFILE_FWSUP_NONE) {
+ 		if (bus_up)
+ 			brcmf_set_pmk(vif->ifp, NULL, 0);
+ 		vif->profile.use_fwsup = BRCMF_PROFILE_FWSUP_NONE;
+ 	}
+ 	brcmf_dbg(TRACE, "Exit\n");
++}
++
++static void brcmf_link_down(struct brcmf_cfg80211_vif *vif, u16 reason,
++			    bool locally_generated)
++{
++	__brcmf_link_down(vif, reason, locally_generated, false);
+ }
+ 
+ static s32
+@@ -3318,6 +3325,21 @@
+ 					     &cfg->assoclist,
+ 					     sizeof(cfg->assoclist));
+ 		if (err) {
++			/* The host confirmed a dead link after the command timed
++			 * out. Notify cfg80211 outside proto_block. Do not send a
++			 * disassociation or key command down a failed PCIe link.
++			 */
++			if (IS_BUILTIN(CONFIG_PCI_EXYNOS7420) && err == -ENOLINK &&
++			    drvr->bus_if->proto_type == BRCMF_PROTO_MSGBUF &&
++			    !ifp->bsscfgidx && wdev->iftype == NL80211_IFTYPE_STATION &&
++			    test_bit(BRCMF_VIF_STATUS_CONNECTED, &ifp->vif->sme_state)) {
++				bphy_err(drvr, "Wi-Fi PCIe loss confirmed, dropping stale association\n");
++				__brcmf_link_down(ifp->vif, WLAN_REASON_UNSPECIFIED, true, true);
++				brcmf_init_prof(&ifp->vif->profile);
++				brcmf_net_setcarrier(ifp, false);
++				cfg->assoclist.count = 0;
++				return -ENOLINK;
++			}
+ 			/* GET_ASSOCLIST unsupported by firmware of older chips */
+ 			if (err == -EBADE)
+ 				bphy_info_once(drvr, "BRCMF_C_GET_ASSOCLIST unsupported\n");

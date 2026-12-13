@@ -1,0 +1,16 @@
+[Unit]
+Description=G9209 Wi-Fi 失联哨兵（PCIe 链路死亡时抓现场并停机）
+Documentation=file:/root/g9209-tools/g9209-wifi-sentry.sh
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/g9209-wifi-sentry.sh
+Restart=on-failure
+RestartSec=60
+# 抓现场要写盘，给足时间；但正常退出（抓到或已有所见）不要重启
+KillMode=mixed
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
