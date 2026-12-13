@@ -194,12 +194,23 @@ JSON
 
 # ── 主循环 ──
 echo $$ > "$PIDF"
-trap 'rm -f "$PIDF"' EXIT INT TERM
+# ⚠️ INT/TERM 的 trap 必须显式 exit：
+# 如果只删 pidfile 不退出，主循环会继续跑到下一个分片 sleep 结束，
+# systemd 等满 TimeoutStopSec 后 SIGKILL，日志里就会出现
+# "Failed with result 'timeout'"（实测踩到过两次）。
+trap 'rm -f "$PIDF"; exit 0' INT TERM
+trap 'rm -f "$PIDF"' EXIT
 
 log "# sentry start interval=${INTERVAL}s kernel=$(uname -r)"
 
-# 启动自检：刚开机时 PCIe 还没枚举完，先等 30 秒
-sleep 30
+# 启动自检：刚开机时 PCIe 还没枚举完，先等 30 秒。
+# ⚠️ 必须拆成 1 秒粒度：bash 在前台 sleep 期间不处理 TERM，
+# 单个 sleep 30 会让 systemctl stop 卡满 22 秒以上（实测踩到）。
+remain=30
+while [ "$remain" -gt 0 ]; do
+    sleep 1
+    remain=$((remain - 1))
+done
 
 while :; do
     # 已有现场就退出，不再覆盖
@@ -214,8 +225,12 @@ while :; do
         break
     fi
 
-    # 分片 sleep，收到 TERM 能及时响应
-    for _ in 1 2 3 4; do sleep $((INTERVAL / 4)); done
+    # 1 秒粒度分片 sleep：收到 TERM 最多 1 秒就能响应
+    remain=$INTERVAL
+    while [ "$remain" -gt 0 ]; do
+        sleep 1
+        remain=$((remain - 1))
+    done
 done
 
 log "# sentry exit"
