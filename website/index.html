@@ -380,7 +380,8 @@
       <div class="card">
         <div class="name"><span class="tick">✅</span>WiFi BCM4358</div>
         <p>PCIe0。长跑 <b>4 小时 36 分 / 36,436 组采样</b>，
-        配置 ID 全程可读，<code>msgbuf</code> 超时 <b>0</b>。摄像头取流期间连接保持在线。</p>
+        配置 ID 全程可读，<code>msgbuf</code> 超时 <b>0</b>。摄像头取流期间连接保持在线。<br>
+        <b>#23</b> 掉链后自愈：控制器复位 + 端点 config 恢复 + systemd 自动重载 brcmfmac 固件。</p>
       </div>
 
       <div class="card">
@@ -487,6 +488,21 @@
           <code>MSGBUF_IOCTL_RESP_TIMEOUT = 2000ms</code> —— 驱动自己的单条 dcmd 等待上限。</p>
         </div>
       </details>
+
+        <details>
+          <summary>WiFi 掉链的真正元凶：link 重训后 DWC 的 DBI 从口卡死 —— 现已自动恢复</summary>
+          <div class="body">
+            <p><strong>根因（#20 强制复现确认）</strong>：Exynos 7420 的 DWC PCIe 控制器一旦
+            LTSSM 重新训练（link-down），DBI 从口就全部读回 <code>0xffffffff</code>；
+            ELBI 仍可读、LTSSM 自己能回 L0，但 DBI 永不恢复，必须整条控制器复位/重初始化。</p>
+            <p><strong>#23 恢复链</strong>：gpg2-2 <code>pcie_reset</code> pinctrl 脉冲 + <code>host_init</code>
+            恢复 DBI → <code>pci_restore_state(端点)</code> 恢复被清零的端点 config（掉链时 BCM4358
+            会把 config 复归）→ systemd <code>g9209-wifi-recover-reset.service</code> 监听到
+            <code>controller re-initialised</code> 后自动写 debugfs 重载 brcmfmac 固件。</p>
+            <p>实测：强制 link-down → 控制器恢复 1 次成功 → 固件重载 → ping 网关 1.5 ms。
+            最初诱因（谁触发了链路重训）仍未定。</p>
+          </div>
+        </details>
 
       <details>
         <summary>CMU_FSYS1 共享时钟：一个时钟 ID 撞号能让根分区变只读</summary>

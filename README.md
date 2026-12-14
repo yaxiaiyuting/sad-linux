@@ -40,6 +40,11 @@
 - ✅ **WiFi** —— BCM4358 on PCIe0。长跑实测：34,458 组采样 / 4h36m，配置 ID 全程可读
   （根口 `a574144d`、端点 `43e914e4`），IRQ58 从 2,365 增到 533,690，`msgbuf` 超时 **0**；
   摄像头两档取流 + 多次停启期间连接保持在线
+- ✅ **WiFi 掉链自愈（#23 内核）** —— 抓到并根治「PCIe link 重训后 DWC 控制器 DBI 从口失效」
+  （全读 `0xffffffff`，ELBI 仍可读，链路自回 L0 也不恢复）。gpg2-2 pinctrl 脉冲 + `host_init`
+  重初始化恢复 DBI → `pci_restore_state(端点)` 恢复被清零的端点 config →
+  systemd `g9209-wifi-recover-reset.service` 看到 `controller re-initialised` 后自动重载
+  brcmfmac 固件 → WiFi 回来（强制 link-down 实测 ping 网关 1.5 ms）
 - ✅ **指纹全链路打通** —— `gud-exynos7420` + VFS7xxx + Trustonic `t-base-302A` → `fprintd`
   → `pam_fprintd` → GTK4 图形界面，**真机录入 + 识别通过**（匹配分数 95/124/160）
 - ✅ **蓝牙** —— BCM4358 UART，`hci0` UP RUNNING，出厂 MAC 恢复
@@ -95,7 +100,7 @@
 | **后摄帧率** | 直连预览 22.2–22.4 fps（软件 ISP 后，原 14.0–14.2） | 1080p 采样周期仍约 33.3 ms，还有空间 |
 | **双摄并发** | PipeWire 双路 1080p 接近 30 fps | 真实桌面流畅度、退出偶发崩溃、拍照停顿 |
 | **前摄曝光** | `#17` 已部署自动曝光稳定补丁 | 强光/弱光下的成片复核 |
-| **WiFi 间歇断链** | 长跑零 `msgbuf` 超时；观察到 wpa_supplicant 关联中断 11 次，同期 PCIe 配置 ID 与 MSI 全正常 | 区分「关联中断」与「PCIe 失联」的自动判据已就绪，等真凶 |
+| **WiFi 偶发断链** | **已定位 + 自愈（#23）**：PCIe link 重训后 DWC DBI 从口失效；控制器复位 + 端点 config 恢复 + systemd 自动重载 brcmfmac 固件（强制 link-down 实测恢复成功） | 最初诱因（谁让链路重训）仍未定，继续长跑观察 |
 | **功耗** | 无头模式 `MemAvailable` 204 MB → 2438 MB | 待机电流、热设计 |
 
 > 后摄的寄存器级施工蓝图见 `docs/摄像头与指纹子系统深度拆解与施工蓝图-20261209.md`
@@ -383,6 +388,7 @@ S-Boot 从 EL1 进入 Linux，不配 `CNTVOFF_EL2`，而 `CNTVOFF` 只有 EL2 �
 | C | `IRQ57: set affinity failed(-22)` | CPU 热插拔打断 PCI-MSI 亲和性 | `docs/WiFi第三次故障-CPU热插拔打断MSI-Three故障型总结-20261119.md` |
 | D | 每天几十次自断连 | NetworkManager MAC 随机化 | `docs/WiFi第四型-NM的MAC随机化导致自我断连-20261122.md` |
 | **E** | 连不上，NM 报 `ssid-not-found`；`msgbuf_query_dcmd: Timeout` 刷屏，但 `carrier` 仍是 1 | **① 真因（内核 #15 已修）：MSI 排空循环误读 `IRQ_PULSE` 而非 `IRQ_LEVEL`，密集 MSI 时漏采二次中断 → MSGBUF 环失步；② 看门狗判据错误**（v3 见 carrier=1 就早退，`RECOVER-B` 从未执行） | `docs/WiFi第五型-固件失步叠加看门狗缺陷与共享时钟事故-20261210.md` |
+| **F** | link 重训后 DBI 读全 `0xffffffff`、`msgbuf` 超时、NM 仍显示 connected | **DWC/Exynos7420 控制器行为**：link re-train 后 DBI 从口失效，ELBI 可读、LTSSM 自回 L0 也不恢复（#19 现场 + #20 强制复现）。#23 修复：gpg2-2 pinctrl 脉冲 + host_init 恢复 DBI → pci_restore_state(端点) 恢复端点 config → systemd 重载 brcmfmac 固件 | `docs/SM-G9209-WiFi失联-阶段三-现场分析-20261214.md`、`docs/SM-G9209-WiFi失联-阶段五-强制重现与根因-20261214.md` |
 
 ### 时钟 / 电源 / 共享资源
 
@@ -604,6 +610,10 @@ g9209-headless-off    # 恢复：供电回来 + 重绑 stmfts + 点亮背光 + u
 | `docs/WiFi第二次故障-B型固件挂死与自动恢复-20261117.md` | B 型：MSGBUF 失步 |
 | `docs/WiFi第三次故障-CPU热插拔打断MSI-Three故障型总结-20261119.md` | C 型：MSI 亲和性 |
 | `docs/WiFi第四型-NM的MAC随机化导致自我断连-20261122.md` | D 型：MAC 随机化 |
+| `docs/SM-G9209-WiFi失联-内核19现场捕捉-20261214.md` | #19 现场：#19 内核首次抓到 linkdown → DBI 全 1 的顺序 |
+| `docs/SM-G9209-WiFi失联-阶段三-现场分析-20261214.md` | 阶段三：DBI 从口卡死机制（ELBI 位、LTSSM↔DBI） |
+| `docs/SM-G9209-WiFi失联-阶段四-根因方向-20261214.md` | 阶段四：5 轴排雷（端侧/PHY/观测副作用/DBI/USB） |
+| `docs/SM-G9209-WiFi失联-阶段五-强制重现与根因-20261214.md` | 阶段五：#20 强制 linkdown 复现 + 根因确认 |
 
 ### 显示 / GPU / 触摸
 
