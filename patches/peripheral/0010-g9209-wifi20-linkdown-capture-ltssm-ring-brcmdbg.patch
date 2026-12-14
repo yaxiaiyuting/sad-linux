@@ -1,0 +1,195 @@
+--- a/drivers/pci/controller/dwc/pci-exynos7420.c
++++ b/drivers/pci/controller/dwc/pci-exynos7420.c
+@@ -27,6 +27,7 @@
+ #include <linux/clk.h>
+ #include <linux/delay.h>
+ #include <linux/gpio/consumer.h>
++#include <linux/hrtimer.h>
+ #include <linux/interrupt.h>
+ #include <linux/irqreturn.h>
+ #include <linux/kernel.h>
+@@ -37,6 +38,7 @@
+ #include <linux/pci.h>
+ #include <linux/pinctrl/consumer.h>
+ #include <linux/platform_device.h>
++#include <linux/workqueue.h>
+ #include <linux/soc/samsung/exynos7420-wifi.h>
+ 
+ #include "pcie-designware.h"
+@@ -54,6 +56,10 @@
+ #define EXYNOS7420_PCIE_L1_BUG_FIX_ENABLE	0x038
+ #define EXYNOS7420_PCIE_APP_REQ_EXIT_L1		0x040
+ #define EXYNOS7420_PCIE_ELBI_RDLH_LINKUP	0x074
++#define EXYNOS7420_PCIE_ELBI_BUS_NUM		0x01c
++#define EXYNOS7420_PCIE_ELBI_LTSSM_H		0x070
++#define EXYNOS7420_PCIE_ELBI_07C		0x07c
++#define EXYNOS7420_PCIE_ELBI_084		0x084
+ #define EXYNOS7420_PCIE_ELBI_XMLH_LINKUP	BIT(4)
+ #define EXYNOS7420_PCIE_CORE_RESETN_DISABLE	0x0f0
+ #define EXYNOS7420_PCIE_APP_REQ_EXIT_L1_MODE	0x0f4
+@@ -178,6 +184,7 @@
+ 	u32 pulse;
+ 	u32 level;
+ 	u32 special;
++	bool link_down;
+ };
+ 
+ struct exynos7420_dbi_history {
+@@ -242,6 +249,13 @@
+ 	struct pinctrl_state *pinctrl_default;
+ 	struct pinctrl_state *pinctrl_reset;
+ 	struct exynos7420_dbi_history history;
++	/* #20: linkdown 事件后的延时追踪 + 1 kHz LTSSM 环形采样 */
++	struct delayed_work wifi_ld_work;
++	int wifi_ld_step;
++	bool wifi_ld_armed;
++	struct hrtimer ltssm_timer;
++	u8 ltssm_ring[4096];
++	u32 ltssm_idx;
+ };
+ 
+ static inline struct exynos7420_pcie *to_exynos7420_pcie(struct dw_pcie *pci)
+@@ -444,6 +458,7 @@
+ 	e->pulse = pulse;
+ 	e->level = level;
+ 	e->special = special;
++	e->link_down = !!(special & EXYNOS7420_PCIE_IRQ_LINK_DOWN);
+ 	e->first_bad_ns = 0;
+ 	e->confirmed_ns = 0;
+ }
+@@ -898,6 +913,85 @@
+ /* Interrupts (legacy INTx pulse + DesignWare MSI)                     */
+ /* ------------------------------------------------------------------ */
+ 
++#define EXYNOS7420_LTSSM_RING_SIZE	4096
++
++/* 1 kHz：把 0x074 低 5 位（LTSSM）打进 4096 项环形缓冲（4 秒窗口）。 */
++static enum hrtimer_restart exynos7420_ltssm_timer_fn(struct hrtimer *t)
++{
++	struct exynos7420_pcie *ep = container_of(t, struct exynos7420_pcie,
++						  ltssm_timer);
++	u32 v = readl(ep->elbi_base + EXYNOS7420_PCIE_ELBI_RDLH_LINKUP);
++
++	ep->ltssm_ring[ep->ltssm_idx & (EXYNOS7420_LTSSM_RING_SIZE - 1)] =
++		(u8)(v & 0x1f);
++	ep->ltssm_idx++;
++	hrtimer_forward_now(t, ktime_set(0, 1000000)); /* 1 ms */
++	return HRTIMER_RESTART;
++}
++
++static void exynos7420_wifi_dbi_probe(struct exynos7420_pcie *ep, const char *tag)
++{
++	void __iomem *elbi = ep->elbi_base;
++	u32 id = dw_pcie_read_dbi(&ep->pci, 0x000, 4);
++	u32 dbg0 = dw_pcie_read_dbi(&ep->pci, 0x728, 4);
++	u32 dbg1 = dw_pcie_read_dbi(&ep->pci, 0x72c, 4);
++	u32 msi = dw_pcie_read_dbi(&ep->pci, 0x830, 4);
++	u32 atu = dw_pcie_read_dbi(&ep->pci, 0x908, 4);
++
++	dev_warn(ep->pci.dev,
++		 "Wi-Fi %s DBI id=%#x dbg0=%#x dbg1=%#x msi=%#x atu=%#x\n",
++		 tag, id, dbg0, dbg1, msi, atu);
++	dev_warn(ep->pci.dev,
++		 "Wi-Fi %s ELBI3 bus=%#x ltsh=%#x 7c=%#x 84=%#x\n",
++		 tag, readl(elbi + EXYNOS7420_PCIE_ELBI_BUS_NUM),
++		 readl(elbi + EXYNOS7420_PCIE_ELBI_LTSSM_H),
++		 readl(elbi + EXYNOS7420_PCIE_ELBI_07C),
++		 readl(elbi + EXYNOS7420_PCIE_ELBI_084));
++}
++
++static void exynos7420_ltssm_ring_dump(struct exynos7420_pcie *ep)
++{
++	u32 idx = READ_ONCE(ep->ltssm_idx);
++	u32 start = idx > EXYNOS7420_LTSSM_RING_SIZE ?
++		    idx - EXYNOS7420_LTSSM_RING_SIZE : 0;
++	u32 prev = 0xff;
++	u32 i;
++	int n = 0;
++
++	for (i = start; i < idx && n < 24; i++) {
++		u32 v = ep->ltssm_ring[i & (EXYNOS7420_LTSSM_RING_SIZE - 1)];
++
++		if (v != prev) {
++			dev_warn(ep->pci.dev,
++				 "Wi-Fi ltssm ring: -%ums=%#x\n",
++				 (idx - i), v);
++			prev = v;
++			n++;
++		}
++	}
++}
++
++static const int exynos7420_wifi_ld_delay_ms[] = { 1, 10, 100, 500, 1000, 2000 };
++
++static void exynos7420_wifi_ld_work(struct work_struct *work)
++{
++	struct exynos7420_pcie *ep = container_of(to_delayed_work(work),
++						  struct exynos7420_pcie,
++						  wifi_ld_work);
++	int step = ep->wifi_ld_step;
++	u32 link = readl(ep->elbi_base + EXYNOS7420_PCIE_ELBI_RDLH_LINKUP);
++	u32 id = dw_pcie_read_dbi(&ep->pci, 0x000, 4);
++
++	dev_warn(ep->pci.dev, "Wi-Fi ld-follow +%dms link=%#x id=%#x\n",
++		 exynos7420_wifi_ld_delay_ms[step], link, id);
++	step++;
++	if (step < ARRAY_SIZE(exynos7420_wifi_ld_delay_ms)) {
++		ep->wifi_ld_step = step;
++		schedule_delayed_work(&ep->wifi_ld_work,
++				      msecs_to_jiffies(exynos7420_wifi_ld_delay_ms[step]));
++	}
++}
++
+ /*
+  * Wi-Fi link-down indication (from 0002). IRQ_LEVEL[4] also latches during
+  * healthy link training; use IRQ_SPECIAL[2] to distinguish a real link-down.
+@@ -933,6 +1027,13 @@
+ 			 readl(gates + EXYNOS7420_FSYS1_ENABLE_SCLK11),
+ 			 readl(gates + EXYNOS7420_FSYS1_ENABLE_SCLK12),
+ 			 readl(gates + EXYNOS7420_FSYS1_ENABLE_SCLK13));
++	exynos7420_wifi_dbi_probe(ep, "link");
++	exynos7420_ltssm_ring_dump(ep);
++	if (!ep->wifi_ld_armed) {
++		ep->wifi_ld_armed = true;
++		ep->wifi_ld_step = 0;
++		schedule_delayed_work(&ep->wifi_ld_work, msecs_to_jiffies(1));
++	}
+ }
+ 
+ static irqreturn_t exynos7420_pcie_irq_handler(int irq, void *arg)
+@@ -960,7 +1061,9 @@
+ 	writel(level, ep->elbi_base + EXYNOS7420_PCIE_IRQ_LEVEL);
+ 	if (val & EXYNOS7420_PCIE_IRQ_LINK_DOWN)
+ 		dev_info_ratelimited(ep->pci.dev, "PCIe link down event\n");
+-	writel(val, ep->elbi_base + EXYNOS7420_PCIE_IRQ_SPECIAL);
++	/* #20: 保留 LINK_DOWN 锁存位（供超时路径和事后诊断使用） */
++	writel(val & ~EXYNOS7420_PCIE_IRQ_LINK_DOWN,
++	       ep->elbi_base + EXYNOS7420_PCIE_IRQ_SPECIAL);
+ 	if (ep->ch_num == 1 && !(level & EXYNOS7420_PCIE_IRQ_MSI_ENABLE) &&
+ 	    ((level & EXYNOS7420_PCIE_IRQ_LINKDOWN_ENABLE) ||
+ 	     (val & EXYNOS7420_PCIE_IRQ_LINK_DOWN)))
+@@ -1253,6 +1356,14 @@
+ 	dev_info(dev, "held %d PCIe clocks (PHY refclk must never be gated)\n",
+ 		 ep->num_clks);
+ 
++	if (ep->ch_num == 1) {
++		INIT_DELAYED_WORK(&ep->wifi_ld_work, exynos7420_wifi_ld_work);
++		hrtimer_setup(&ep->ltssm_timer, exynos7420_ltssm_timer_fn,
++			      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
++		hrtimer_start(&ep->ltssm_timer, ktime_set(0, 1000000),
++			      HRTIMER_MODE_REL);
++	}
++
+ 	ep->perst_gpio = devm_gpiod_get_optional(dev, "perst", GPIOD_OUT_HIGH);
+ 	if (IS_ERR(ep->perst_gpio))
+ 		return dev_err_probe(dev, PTR_ERR(ep->perst_gpio),
+@@ -1402,7 +1513,8 @@
+ 	dev_warn(dev, "Wi-Fi timeout cmd=%u now_ns=%llu irq_ns=%llu msi_ns=%llu pair_ns=%llu last_irq=%#x/%#x/%#x\n",
+ 		 cmd, now, e.irq_ns, last_msi, e.confirmed_ns, e.pulse, e.level, e.special);
+ 	special = exynos7420_wifi_snapshot(ep, true);
+-	if (!pair || special == U32_MAX || !(special & EXYNOS7420_PCIE_IRQ_LINK_DOWN))
++	if (!pair || special == U32_MAX ||
++	    (!(special & EXYNOS7420_PCIE_IRQ_LINK_DOWN) && !e.link_down))
+ 		return false;
+ 
+ 	/* An IRQ or a successful root read during the snapshot vetoes it. */
