@@ -34,7 +34,7 @@ case "${1:-check}" in
             echo "uptime: $(uptime -p)"
             echo "哨兵: $(systemctl is-active g9209-wifi-sentry 2>/dev/null)"
             echo "TRIGGER: $([ -f /var/lib/wifi-sentry/TRIGGER ] && echo "存在 $(cat /var/lib/wifi-sentry/TRIGGER.meta 2>/dev/null | tr -d "\n")" || echo 无)"
-            echo "采样帧: $(wc -l < /var/lib/wifi-sentry/samples.log 2>/dev/null || echo 0)"
+            echo "采样帧: $(wc -l < /var/lib/wifi-sentry/samples2.log 2>/dev/null || wc -l < /var/lib/wifi-sentry/samples.log 2>/dev/null || echo 0)"
             echo "现场目录: $(ls -d /var/lib/wifi-sentry/incident-* 2>/dev/null | wc -l) 个"
             echo
             echo "当前健康:"

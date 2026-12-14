@@ -1,0 +1,197 @@
+--- a/drivers/pci/controller/dwc/pci-exynos7420.c
++++ b/drivers/pci/controller/dwc/pci-exynos7420.c
+@@ -218,6 +218,7 @@
+ 	void __iomem *cmu_base;
+ 	void __iomem *phy_pcs_base;
+ 	void __iomem *gates_base;
++	void __iomem *topc_base;	/* CMU_TOPC PLL CON0 (lock bits) */
+ 	struct gpio_desc *perst_gpio;
+ 	struct gpio_desc *wl_en_gpio;
+ 	/*
+@@ -548,6 +549,51 @@
+ 	dev_warn(ep->pci.dev,
+ 		 "Wi-Fi %s pmu=%#x qch=%#x ac=%#x pc=%#x sclk=%#x/%#x/%#x\n",
+ 		 cause, pmu, qch, ac, pc, s11, s12, s13);
++
++	/* ---- #19: PHY / SYSREG / DBI 握手 / TOPC PLL lock 快照 ---- */
++	{
++		u32 blk = U32_MAX, ppc = U32_MAX;
++		u32 phy0 = U32_MAX, phy1 = U32_MAX, phy2 = U32_MAX, phy3 = U32_MAX;
++		u32 enl, enp, lts, ex1, exm, aw, arm, rn;
++		u32 lock = 0;
++
++		if (ep->block_base && !ep->skip_phy_sysreg)
++			blk = readl(ep->block_base);
++		if (ep->phy_pcs_base && !ep->skip_phy_pcs)
++			ppc = readl(ep->phy_pcs_base);
++		if (ep->phy_base) {
++			phy0 = readl(ep->phy_base + 0x010);
++			phy1 = readl(ep->phy_base + EXYNOS7420_PCIE_PHY_PWR_CTRL);
++			phy2 = readl(ep->phy_base + EXYNOS7420_PCIE_PHY_PMA_CTRL0);
++			phy3 = readl(ep->phy_base + EXYNOS7420_PCIE_PHY_PMA_CTRL1);
++		}
++		enl = readl(elbi + EXYNOS7420_PCIE_IRQ_EN_LEVEL);
++		enp = readl(elbi + EXYNOS7420_PCIE_IRQ_EN_PULSE);
++		lts = readl(elbi + EXYNOS7420_PCIE_APP_LTSSM_ENABLE);
++		ex1 = readl(elbi + EXYNOS7420_PCIE_APP_REQ_EXIT_L1);
++		exm = readl(elbi + EXYNOS7420_PCIE_APP_REQ_EXIT_L1_MODE);
++		aw  = readl(elbi + EXYNOS7420_PCIE_ELBI_SLV_AWMISC);
++		arm = readl(elbi + EXYNOS7420_PCIE_ELBI_SLV_ARMISC);
++		rn  = readl(elbi + EXYNOS7420_PCIE_CORE_RESETN_DISABLE);
++		if (ep->topc_base) {
++			if (readl(ep->topc_base + 0x100) & BIT(29))
++				lock |= BIT(0);	/* CC PLL */
++			if (readl(ep->topc_base + 0x110) & BIT(29))
++				lock |= BIT(1);	/* BUS0 PLL */
++			if (readl(ep->topc_base + 0x120) & BIT(29))
++				lock |= BIT(2);	/* BUS1 PLL */
++			if (readl(ep->topc_base + 0x130) & BIT(29))
++				lock |= BIT(3);	/* MFC PLL */
++			if (readl(ep->topc_base + 0x140) & BIT(29))
++				lock |= BIT(4);	/* AUD PLL */
++		}
++		dev_warn(ep->pci.dev,
++			 "Wi-Fi %s ELBI2 enl=%#x enp=%#x lts=%#x ex1=%#x exm=%#x aw=%#x ar=%#x rn=%#x\n",
++			 cause, enl, enp, lts, ex1, exm, aw, arm, rn);
++		dev_warn(ep->pci.dev,
++			 "Wi-Fi %s PHY blk=%#x ppc=%#x phy=%#x/%#x/%#x/%#x topc_lock=%#x\n",
++			 cause, blk, ppc, phy0, phy1, phy2, phy3, lock);
++	}
+ 	return special;
+ }
+ 
+@@ -852,6 +898,43 @@
+ /* Interrupts (legacy INTx pulse + DesignWare MSI)                     */
+ /* ------------------------------------------------------------------ */
+ 
++/*
++ * Wi-Fi link-down indication (from 0002). IRQ_LEVEL[4] also latches during
++ * healthy link training; use IRQ_SPECIAL[2] to distinguish a real link-down.
++ * Mask only the link-down IRQ after the first hit so it cannot storm.
++ */
++static void exynos7420_wifi_link_event(struct exynos7420_pcie *ep,
++				       u32 level, u32 special)
++{
++	void __iomem *elbi = ep->elbi_base;
++	void __iomem *gates = ep->gates_base;
++	u32 enable;
++
++	if (ep->ch_num != 1 || !(special & EXYNOS7420_PCIE_IRQ_LINK_DOWN))
++		return;
++
++	enable = readl(elbi + EXYNOS7420_PCIE_IRQ_EN_LEVEL);
++	if (!(enable & EXYNOS7420_PCIE_IRQ_LINKDOWN_ENABLE))
++		return;
++
++	writel(enable & ~EXYNOS7420_PCIE_IRQ_LINKDOWN_ENABLE,
++	       elbi + EXYNOS7420_PCIE_IRQ_EN_LEVEL);
++	dev_warn(ep->pci.dev,
++		 "Wi-Fi link event: level=%#x special=%#x enable=%#x link=%#x dstate=%#x ltssm_en=%#x\n",
++		 level, special, enable,
++		 readl(elbi + EXYNOS7420_PCIE_ELBI_RDLH_LINKUP),
++		 readl(elbi + EXYNOS7420_WIFI_DSTATE),
++		 readl(elbi + EXYNOS7420_PCIE_APP_LTSSM_ENABLE));
++	if (gates)
++		dev_warn(ep->pci.dev,
++			 "Wi-Fi FSYS1: aclk=%#x pclk=%#x sclk=%#x/%#x/%#x\n",
++			 readl(gates + EXYNOS7420_FSYS1_ENABLE_ACLK),
++			 readl(gates + EXYNOS7420_FSYS1_ENABLE_PCLK),
++			 readl(gates + EXYNOS7420_FSYS1_ENABLE_SCLK11),
++			 readl(gates + EXYNOS7420_FSYS1_ENABLE_SCLK12),
++			 readl(gates + EXYNOS7420_FSYS1_ENABLE_SCLK13));
++}
++
+ static irqreturn_t exynos7420_pcie_irq_handler(int irq, void *arg)
+ {
+ 	struct exynos7420_pcie *ep = arg;
+@@ -862,9 +945,10 @@
+ 	writel(pulse, ep->elbi_base + EXYNOS7420_PCIE_IRQ_PULSE);
+ 
+ 	level = readl(ep->elbi_base + EXYNOS7420_PCIE_IRQ_LEVEL);
+-	writel(level, ep->elbi_base + EXYNOS7420_PCIE_IRQ_LEVEL);
+-
+ 	val = readl(ep->elbi_base + EXYNOS7420_PCIE_IRQ_SPECIAL);
++
++	exynos7420_wifi_link_event(ep, level, val);
++
+ 	if (ep->ch_num == 1) {
+ 		struct exynos7420_wifi_event *e = &ep->history.wifi;
+ 		unsigned long flags;
+@@ -873,9 +957,14 @@
+ 		exynos7420_record_irq(e, ktime_get_ns(), pulse, level, val);
+ 		raw_spin_unlock_irqrestore(&ep->dbi_lock, flags);
+ 	}
++	writel(level, ep->elbi_base + EXYNOS7420_PCIE_IRQ_LEVEL);
+ 	if (val & EXYNOS7420_PCIE_IRQ_LINK_DOWN)
+ 		dev_info_ratelimited(ep->pci.dev, "PCIe link down event\n");
+ 	writel(val, ep->elbi_base + EXYNOS7420_PCIE_IRQ_SPECIAL);
++	if (ep->ch_num == 1 && !(level & EXYNOS7420_PCIE_IRQ_MSI_ENABLE) &&
++	    ((level & EXYNOS7420_PCIE_IRQ_LINKDOWN_ENABLE) ||
++	     (val & EXYNOS7420_PCIE_IRQ_LINK_DOWN)))
++		return IRQ_HANDLED;
+ 
+ #ifdef CONFIG_PCI_MSI
+ 	if (pp->use_imsi_rx && pp->msi_irq_domain) {
+@@ -892,6 +981,12 @@
+ 		do {
+ 			dw_handle_msi_irq(pp);
+ 			pending = readl(ep->elbi_base + EXYNOS7420_PCIE_IRQ_LEVEL);
++			if (ep->ch_num == 1 &&
++			    (pending & EXYNOS7420_PCIE_IRQ_LINKDOWN_ENABLE)) {
++				u32 sp = readl(ep->elbi_base + EXYNOS7420_PCIE_IRQ_SPECIAL);
++
++				exynos7420_wifi_link_event(ep, pending, sp);
++			}
+ 			if (pending)
+ 				writel(pending, ep->elbi_base + EXYNOS7420_PCIE_IRQ_LEVEL);
+ 		} while ((pending & EXYNOS7420_PCIE_IRQ_MSI_ENABLE) && ++iter < 64);
+@@ -976,8 +1071,35 @@
+ 	return 0;
+ }
+ 
++static void exynos7420_pcie_post_init(struct dw_pcie_rp *pp)
++{
++	struct exynos7420_pcie *ep = to_exynos7420_pcie(to_dw_pcie_from_pp(pp));
++	void __iomem *elbi = ep->elbi_base;
++	u32 enable, level, special;
++
++	if (ep->ch_num != 1)
++		return;
++
++	/* Record baseline. Acknowledge only stale link indications. */
++	level = readl(elbi + EXYNOS7420_PCIE_IRQ_LEVEL);
++	special = readl(elbi + EXYNOS7420_PCIE_IRQ_SPECIAL);
++	enable = readl(elbi + EXYNOS7420_PCIE_IRQ_EN_LEVEL);
++	if (level & EXYNOS7420_PCIE_IRQ_LINKDOWN_ENABLE)
++		writel(EXYNOS7420_PCIE_IRQ_LINKDOWN_ENABLE,
++		       elbi + EXYNOS7420_PCIE_IRQ_LEVEL);
++	if (special & EXYNOS7420_PCIE_IRQ_LINK_DOWN)
++		writel(EXYNOS7420_PCIE_IRQ_LINK_DOWN,
++		       elbi + EXYNOS7420_PCIE_IRQ_SPECIAL);
++	writel(enable | EXYNOS7420_PCIE_IRQ_LINKDOWN_ENABLE,
++	       elbi + EXYNOS7420_PCIE_IRQ_EN_LEVEL);
++	dev_info(ep->pci.dev,
++		 "Wi-Fi link monitor: initial level=%#x special=%#x enabled=%#x\n",
++		 level, special, readl(elbi + EXYNOS7420_PCIE_IRQ_EN_LEVEL));
++}
++
+ static const struct dw_pcie_host_ops exynos7420_pcie_host_ops = {
+ 	.init = exynos7420_pcie_host_init,
++	.post_init = exynos7420_pcie_post_init,
+ };
+ 
+ static const struct dw_pcie_ops exynos7420_dw_pcie_ops = {
+@@ -1048,6 +1170,13 @@
+ 	if (IS_ERR(ep->gates_base))
+ 		return PTR_ERR(ep->gates_base);
+ 
++	/*
++	 * CMU_TOPC (0x10570000) 的 PLL CON0：快照里读 lock 位 (bit29)。
++	 * clk_summary 的 rate 是按 CON 重算的，unlock 不会体现出来；
++	 * 锁位只在 enable/set_rate 时 poll。
++	 */
++	ep->topc_base = devm_ioremap(dev, 0x10570000, 0x1000);
++
+ 	dev_dbg(dev, "all Exynos7420 PCIe register blocks mapped\n");
+ 
+ 	return 0;
