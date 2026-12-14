@@ -1,0 +1,144 @@
+--- a/drivers/pci/controller/dwc/pci-exynos7420.c
++++ b/drivers/pci/controller/dwc/pci-exynos7420.c
+@@ -263,6 +263,10 @@
+ 	bool wifi_recovering;
+ 	bool wifi_removing;
+ 	unsigned int wifi_recover_attempts;
++	/* #23: PCI 配置快照 + 根口/端点指针 */
++	struct delayed_work wifi_cfg_save_work;
++	struct pci_dev *wifi_rp;
++	struct pci_dev *wifi_ep;
+ };
+ 
+ static inline struct exynos7420_pcie *to_exynos7420_pcie(struct dw_pcie *pci)
+@@ -1213,6 +1217,103 @@
+ 		 level, special, readl(elbi + EXYNOS7420_PCIE_IRQ_EN_LEVEL));
+ }
+ 
++static struct pci_dev *exynos7420_wifi_find_rootport(struct exynos7420_pcie *ep)
++{
++	struct pci_bus *bus = ep->pci.pp.bridge ? ep->pci.pp.bridge->bus : NULL;
++	struct pci_dev *d;
++
++	if (!bus)
++		return NULL;
++	list_for_each_entry(d, &bus->devices, bus_list) {
++		if (d->devfn == 0)
++			return d;
++	}
++	return NULL;
++}
++
++static struct pci_dev *exynos7420_wifi_find_endpoint(struct pci_dev *rp)
++{
++	struct pci_dev *d;
++
++	if (!rp || !rp->subordinate)
++		return NULL;
++	list_for_each_entry(d, &rp->subordinate->devices, bus_list) {
++		if (d->vendor == PCI_VENDOR_ID_BROADCOM && d->device == 0x43e9)
++			return d;
++	}
++	return NULL;
++}
++
++/* 定期把根口+端点的 config 存进 pci_dev->saved_config_space（供恢复时 restore） */
++static void exynos7420_wifi_cfg_save_work(struct work_struct *work)
++{
++	struct exynos7420_pcie *ep = container_of(to_delayed_work(work),
++						  struct exynos7420_pcie,
++						  wifi_cfg_save_work);
++	struct pci_dev *rp, *epd;
++
++	mutex_lock(&ep->wifi_recover_lock);
++	if (!ep->wifi_removing && !ep->wifi_recovering) {
++		rp = exynos7420_wifi_find_rootport(ep);
++		/* 掉链空窗期里读到的 config 全是 0xffffffff，绝不能存进去
++		 * （2026-12-15 踩过：restore 把 root 18 写成 00ffffff）。
++		 * 只有 DBI 正常（根口 vendor id 可读）才做快照。 */
++		if (rp && dw_pcie_read_dbi(&ep->pci, 0x000, 4) != U32_MAX) {
++			epd = exynos7420_wifi_find_endpoint(rp);
++			ep->wifi_rp = rp;
++			ep->wifi_ep = epd;
++			pci_save_state(rp);
++			if (epd) {
++				u32 v = 0xffffffff;
++
++				pci_read_config_dword(epd, 0x000, &v);
++				if (v != 0xffffffff)
++					pci_save_state(epd);
++			}
++		}
++	}
++	mutex_unlock(&ep->wifi_recover_lock);
++
++	if (!ep->wifi_removing)
++		queue_delayed_work(system_wq, &ep->wifi_cfg_save_work,
++				   msecs_to_jiffies(2000));
++}
++
++/* 链路恢复后：端点若死 → SBR 复位；然后 restore 根口+端点 config */
++static void exynos7420_wifi_endpoint_recover(struct exynos7420_pcie *ep)
++{
++	struct pci_dev *rp = ep->wifi_rp, *epd = ep->wifi_ep;
++	u32 id = 0xffffffff;
++	u16 ctl;
++
++	if (!rp || !epd) {
++		dev_warn(ep->pci.dev, "Wi-Fi recover: no saved rp/ep pointer\n");
++		return;
++	}
++	pci_read_config_dword(epd, 0x000, &id);
++	dev_warn(ep->pci.dev, "Wi-Fi recover: endpoint id=%#x\n", id);
++	if (id != 0xffffffff) {
++		/* 端点活着，但它的 config 被链路事件清零了（cmd=0 / bar0=4，
++		 * 2026-12-15 #23c 实测）——只恢复端点的 config，不动根口
++		 * （restore rp 在 #23b 里把端点又搞成了 ffffffff）。 */
++		pci_restore_state(epd);
++		return;
++	}
++	/* 端点死了：经根口桥控制寄存器做 SBR */
++	pci_read_config_word(rp, PCI_BRIDGE_CONTROL, &ctl);
++	pci_write_config_word(rp, PCI_BRIDGE_CONTROL,
++			      ctl | PCI_BRIDGE_CTL_BUS_RESET);
++	msleep(20);
++	pci_write_config_word(rp, PCI_BRIDGE_CONTROL, ctl);
++	msleep(50);
++	dw_pcie_wait_for_link(&ep->pci);
++	/* 恢复根口（总线号/bridge windows 等）和端点的 config */
++	pci_restore_state(rp);
++	pci_restore_state(epd);
++	pci_read_config_dword(epd, 0x000, &id);
++	dev_warn(ep->pci.dev, "Wi-Fi recover: endpoint after SBR id=%#x\n", id);
++}
++
+ /*
+  * #21: link-down 之后的控制器恢复。
+  * link-down 会让 DWC DBI 从口失去可访问性（读全 1），而 LTSSM 自己能回 L0。
+@@ -1264,6 +1365,7 @@
+ 		id = dw_pcie_read_dbi(pci, 0x000, 4);
+ 		if (id == U32_MAX)
+ 			continue;
++		exynos7420_wifi_endpoint_recover(ep);
+ 		ret = 0;
+ 		break;
+ 	}
+@@ -1453,6 +1555,10 @@
+ 		mutex_init(&ep->wifi_recover_lock);
+ 		INIT_DELAYED_WORK(&ep->wifi_recover_work,
+ 				  exynos7420_wifi_recover_work);
++		INIT_DELAYED_WORK(&ep->wifi_cfg_save_work,
++				  exynos7420_wifi_cfg_save_work);
++		queue_delayed_work(system_wq, &ep->wifi_cfg_save_work,
++				   msecs_to_jiffies(3000));
+ 	}
+ 
+ 	ep->perst_gpio = devm_gpiod_get_optional(dev, "perst", GPIOD_OUT_HIGH);
+@@ -1538,6 +1644,7 @@
+ 
+ 	if (ep->ch_num == 1) {
+ 		ep->wifi_removing = true;
++		cancel_delayed_work_sync(&ep->wifi_cfg_save_work);
+ 		cancel_delayed_work_sync(&ep->wifi_recover_work);
+ 		hrtimer_cancel(&ep->ltssm_timer);
+ 	}
