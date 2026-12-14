@@ -4,10 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SAD Linux — Samsung Galaxy S6 上的 mainline Linux</title>
-<meta name="description" content="SAD Linux：把 2015 年的 Samsung Galaxy S6（Exynos 7420 + 外挂 Qualcomm MDM9635）跑成一台能打电话、能上 4G、能拍照的 Debian 13 桌面。全部驱动已打通。">
+<meta name="description" content="SAD Linux：把 2015 年的 Samsung Galaxy S6（Exynos 7420 + 外挂 Qualcomm MDM9635）跑成一台能打电话、能上 4G、能拍照的 Debian 13 桌面。全部驱动已打通，WiFi 掉链可自愈。">
 <meta name="theme-color" content="#1e1e1e">
 <meta property="og:title" content="SAD Linux — Samsung Galaxy S6 上的 mainline Linux">
-<meta property="og:description" content="全部驱动已打通：前后摄、外挂 MDM9635 基带（4G/VoLTE/SMS）、WiFi、指纹、蓝牙、音频、显示。">
+<meta property="og:description" content="全部驱动已打通：前后摄、外挂 MDM9635 基带（4G/VoLTE/SMS）、WiFi（掉链自愈）、指纹、蓝牙、音频、显示。">
 <meta property="og:image" content="images/sad-linux-fastfetch.png">
 <meta property="og:type" content="website">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🐧</text></svg>">
@@ -337,6 +337,7 @@
         把一台 2015 年的国行电信版 Galaxy S6（Exynos 7420 + <strong>外挂</strong> Qualcomm MDM9635）
         跑成一台能打电话、能发短信、能上 4G、能拍照的
         <strong>Debian 13 桌面系统</strong>。
+        <br><strong>v1.1</strong>：WiFi 掉链也能自愈 —— 控制器复位、端点 config 恢复、固件自动重载。
       </p>
       <p class="lede-sub">
         Mainline Linux 7.4-rc5（非 vendor 内核）· GNOME 48 Wayland · Mesa 25 panfrost
@@ -348,6 +349,7 @@
         <span class="badge">桌面 <b>GNOME 48.7</b></span>
         <span class="badge">驱动 <b>全部打通</b></span>
         <span class="badge">版本 <b>v1.1</b></span>
+        <span class="badge">WiFi <b>掉链自愈</b></span>
       </div>
     </div>
   </div>
