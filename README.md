@@ -1,4 +1,4 @@
-# SAD Linux 1.0 — Samsung Galaxy S6 (SM-G9209)
+# SAD Linux 1.1 — Samsung Galaxy S6 (SM-G9209)
 
 > **SAD** = **S**amsung **A**ctually **D**isaster
 >
@@ -7,11 +7,11 @@
 >
 > **内核**：Linux `7.4.0-rc5`（mainline，非 vendor）　**用户态**：Debian 13 `trixie` arm64
 > **桌面**：GNOME 48 / Wayland（Mesa 25 panfrost）　**语音**：PipeWire + ALSA UCM2
-> **版本**：`1.0`（2026-12-13）
+> **版本**：`1.1`（2026-12-15）
 
 <p align="center">
   <img src="website/images/sad-linux-fastfetch.png"
-       alt="SAD Linux 1.0 on Samsung Galaxy S6 — fastfetch 开机横幅：17×29 死鱼眼企鹅 + 设备信息"
+       alt="SAD Linux 1.1 on Samsung Galaxy S6 — fastfetch 开机横幅：17×29 死鱼眼企鹅 + 设备信息"
        width="820">
 </p>
 
@@ -19,6 +19,19 @@
   <sub>真机截图 · 开终端自动显示 · <code>sad-fetch</code> 看全版 22 字段 ·
   见 <a href="rootfs/sad-linux/"><code>rootfs/sad-linux/</code></a></sub>
 </p>
+
+---
+
+## ✨ v1.1（2026-12-15）— WiFi 掉链自愈
+
+- **根因确认**：Exynos 7420 DWC PCIe 控制器在 LTSSM link 重训后 **DBI 从口失效**（读全 `0xffffffff`），
+  ELBI 仍可读、LTSSM 自回 L0 也不恢复 —— 必须整条控制器复位/重初始化（#20 强制 link-down 复现）。
+- **内核 #23 恢复链**：gpg2-2 `pcie_reset` pinctrl 脉冲 + `host_init` 恢复 DBI →
+  `pci_restore_state(端点)` 恢复被清零的端点 config（掉链时 BCM4358 会把 config 复位）→
+  systemd `g9209-wifi-recover-reset.service` 监听 `controller re-initialised` 后自动重载 brcmfmac 固件。
+- **实测**：强制 link-down → attempt 0 恢复 → 固件重载 → ping 网关 **1.5 ms**；全自动、无需人工。
+- **修复 #22 的 DTB 溢出**：DTB 41,083 > 40,960 槽 → 覆盖 uniLoader 内嵌 initramfs gzip → VFS panic 循环；
+  `tools/g9209-mkboot.py` 加硬检查（DTB 越过 0x15DE800 前 gzip 槽即 sys.exit）。
 
 ---
 
