@@ -1,0 +1,74 @@
+--- a/drivers/pci/controller/dwc/pci-exynos7420.c
++++ b/drivers/pci/controller/dwc/pci-exynos7420.c
+@@ -1123,8 +1123,7 @@
+ 	struct exynos7420_pcie *ep = to_exynos7420_pcie(pci);
+ 	u32 val;
+ 
+-	if (ep->ch_num == 0 && ep->pinctrl &&
+-	    ep->pinctrl_reset && ep->pinctrl_default) {
++	if (ep->pinctrl && ep->pinctrl_reset && ep->pinctrl_default) {
+ 		pinctrl_select_state(ep->pinctrl, ep->pinctrl_reset);
+ 		udelay(20);
+ 		pinctrl_select_state(ep->pinctrl, ep->pinctrl_default);
+@@ -1413,7 +1412,7 @@
+ 	ep->skip_phy_pcs = of_property_read_bool(dev->of_node,
+ 						 "samsung,skip-phy-pcs");
+ 
+-	if (ep->ch_num == 0) {
++	if (ep->ch_num <= 1) {
+ 		ep->pinctrl = devm_pinctrl_get(dev);
+ 		if (!IS_ERR(ep->pinctrl)) {
+ 			ep->pinctrl_default =
+--- a/arch/arm64/boot/dts/exynos/exynos7420-zeroflte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos7420-zeroflte.dts
+@@ -179,10 +179,14 @@
+ 		 * clk_ignore_unused / pd_ignore_unused —— 与 simple-framebuffer 方案配套，
+ 		 *   避免关掉 bootloader 点亮屏幕时用到的时钟与电源域
+ 		 */
+-		bootargs = "console=tty0 maxcpus=1 loglevel=8 clk_ignore_unused pd_ignore_unused deferred_probe_timeout=0 rodata=off";
++		/*
++		 * bootargs 不再放这里：uniLoader 的 dsh_apply_user_command() 会整串
++		 * 重写 /chosen/bootargs（diag.c 里的 args[]）。这里的旧串从未生效，
++		 * 删掉可为 DTB 腾 ~120 字节 —— DTB 槽只有 40,960 字节，
++		 * 超了会覆盖 0x15DE800 处 uniLoader 内嵌的 initramfs gzip！
++		 */
+ 		/* 仪器化内核用：从 /chosen 读 loglevel 与 initcall 跳过列表 */
+ 		g9209,loglevel = <8>;
+-		g9209,skip = "";
+ 		#address-cells = <2>;
+ 		#size-cells = <2>;
+ 		ranges;
+@@ -1511,6 +1515,19 @@
+ 		samsung,pin-pud = <EXYNOS_PIN_PULL_NONE>;
+ 		samsung,pin-drv = <EXYNOS7_PIN_DRV_LV4>;
+ 	};
++
++	/* 原厂 link reset：gpg2-2 func2，pull-up（常态）/ pull-down（复位脉冲） */
++	pcie1_reset_clear: p1rc {
++		samsung,pins = "gpg2-2";
++		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
++		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
++	};
++
++	pcie1_link_reset: p1lr {
++		samsung,pins = "gpg2-2";
++		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
++		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
++	};
+ };
+ 
+ &pinctrl_alive {
+@@ -1547,9 +1564,11 @@
+ 		dma-ranges = <0x42000000 0 0  0 0  1 0>;
+ 		perst-gpios = <&gpg2 0 GPIO_ACTIVE_LOW>;
+ 		wl-en-gpios = <&gpf4 6 GPIO_ACTIVE_HIGH>;
+-		pinctrl-names = "default";
++		pinctrl-names = "default", "pcie_reset";
+ 		pinctrl-0 = <&pcie1_clkreq &pcie1_perst &cfg_wlanen
+-			     &wlan_host_wake>;
++			     &wlan_host_wake &pcie1_reset_clear>;
++		pinctrl-1 = <&pcie1_clkreq &pcie1_perst &cfg_wlanen
++			     &wlan_host_wake &pcie1_link_reset>;
+ 		/*
+ 		 * 必须引用板级 TOP1 固定时钟桩（与 pcie0 同范式），切勿错写
+ 		 * <&clock_fsys1 CLK_ACLK_FSYS1_200 / CLK_SCLK_PHY_FSYS1 /

@@ -202,6 +202,15 @@ def main():
                          f"说明真的需要缩内核")
         if dtb_off + len(dtb) > PAGE + hdr['kernel_size']:
             sys.exit(f"DTB {len(dtb):,} 超出 kernel 段")
+        # ★ DTB 的物理上限：DTB 后面紧跟 uniLoader 内嵌的 initramfs gzip。
+        #   2026-12-15 踩过：DTB 41,083 > 40,960 槽 → 覆盖 0x15DE800 的 gzip 头
+        #   → 内核解不开 initramfs → VFS: Unable to mount root fs panic →
+        #   panic=10 重启循环。这里必须硬拦。
+        gz = d.find(b'\x1f\x8b\x08', dtb_off)
+        if gz > 0 and dtb_off + len(dtb) > gz:
+            sys.exit(f"DTB {len(dtb):,} 超出槽 {gz-dtb_off:,}（超 "
+                     f"{dtb_off + len(dtb) - gz:,} 字节）—— 会覆盖 0x{gz:x} 处的 "
+                     f"uniLoader 内嵌 gzip(initramfs)！请缩 DTS。")
 
         d[image_off:image_off+len(image)] = image
         d[image_off+len(image):dtb_off] = b'\x00' * (slot - len(image))

@@ -1,0 +1,148 @@
+--- a/drivers/pci/controller/dwc/pci-exynos7420.c
++++ b/drivers/pci/controller/dwc/pci-exynos7420.c
+@@ -35,6 +35,7 @@
+ #include <linux/mod_devicetable.h>
+ #include <linux/of.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/pci.h>
+ #include <linux/pinctrl/consumer.h>
+ #include <linux/platform_device.h>
+@@ -256,6 +257,12 @@
+ 	struct hrtimer ltssm_timer;
+ 	u8 ltssm_ring[4096];
+ 	u32 ltssm_idx;
++	/* #21: link-down 控制器恢复 */
++	struct delayed_work wifi_recover_work;
++	struct mutex wifi_recover_lock;
++	bool wifi_recovering;
++	bool wifi_removing;
++	unsigned int wifi_recover_attempts;
+ };
+ 
+ static inline struct exynos7420_pcie *to_exynos7420_pcie(struct dw_pcie *pci)
+@@ -656,6 +663,10 @@
+ /* Link handling                                                       */
+ /* ------------------------------------------------------------------ */
+ 
++static bool wifi_auto_recover = true;
++module_param(wifi_auto_recover, bool, 0644);
++MODULE_PARM_DESC(wifi_auto_recover, "Re-initialise the PCIe controller after a link-down (default: on)");
++
+ static bool exynos7420_pcie_link_up(struct dw_pcie *pci)
+ {
+ 	struct exynos7420_pcie *ep = to_exynos7420_pcie(pci);
+@@ -1034,6 +1045,9 @@
+ 		ep->wifi_ld_step = 0;
+ 		schedule_delayed_work(&ep->wifi_ld_work, msecs_to_jiffies(1));
+ 	}
++	if (wifi_auto_recover && !test_and_set_bit(2, &ep->wifi_loss_seen))
++		schedule_delayed_work(&ep->wifi_recover_work,
++				      msecs_to_jiffies(500));
+ }
+ 
+ static irqreturn_t exynos7420_pcie_irq_handler(int irq, void *arg)
+@@ -1200,6 +1214,81 @@
+ 		 level, special, readl(elbi + EXYNOS7420_PCIE_IRQ_EN_LEVEL));
+ }
+ 
++/*
++ * #21: link-down 之后的控制器恢复。
++ * link-down 会让 DWC DBI 从口失去可访问性（读全 1），而 LTSSM 自己能回 L0。
++ * 按 DWC resume 的序列把控制器重新初始化一遍：
++ *   host_init -> DBI 活性门 -> dw_pcie_setup_rc -> start_link -> wait_for_link
++ *   -> post_init（重新打开 linkdown 中断）
++ * 不做 PERST assert（不重置端点），不动电源/时钟/门控。
++ */
++static void exynos7420_wifi_recover_work(struct work_struct *work)
++{
++	struct exynos7420_pcie *ep = container_of(to_delayed_work(work),
++						  struct exynos7420_pcie,
++						  wifi_recover_work);
++	struct dw_pcie *pci = &ep->pci;
++	struct dw_pcie_rp *pp = &pci->pp;
++	u32 id;
++	int attempt, ret = -EIO;
++
++	mutex_lock(&ep->wifi_recover_lock);
++	if (ep->wifi_removing) {
++		mutex_unlock(&ep->wifi_recover_lock);
++		return;
++	}
++	ep->wifi_recovering = true;
++
++	id = dw_pcie_read_dbi(pci, 0x000, 4);
++	if (id != U32_MAX) {
++		dev_info(pci->dev, "Wi-Fi recover: DBI id=%#x OK, no reset needed\n", id);
++		goto rearm;
++	}
++
++	dev_warn(pci->dev, "Wi-Fi recover: DBI dead (id=%#x), re-initialising controller\n", id);
++	writel(0, ep->elbi_base + EXYNOS7420_PCIE_IRQ_EN_LEVEL);
++	exynos7420_pcie_stop_link(pci);
++
++	for (attempt = 0; attempt < 3; attempt++) {
++		exynos7420_pcie_host_init(pp);
++		id = dw_pcie_read_dbi(pci, 0x000, 4);
++		dev_warn(pci->dev, "Wi-Fi recover attempt %d: DBI id=%#x\n", attempt, id);
++		if (id == U32_MAX)
++			continue;
++		ret = dw_pcie_setup_rc(pp);
++		if (ret)
++			continue;
++		exynos7420_pcie_start_link(pci);
++		ret = dw_pcie_wait_for_link(pci);
++		if (ret)
++			continue;
++		id = dw_pcie_read_dbi(pci, 0x000, 4);
++		if (id == U32_MAX)
++			continue;
++		ret = 0;
++		break;
++	}
++	if (!ret) {
++		ep->wifi_recover_attempts = attempt + 1;
++		exynos7420_pcie_post_init(pp);
++		clear_bit(0, &ep->wifi_loss_seen);
++		clear_bit(1, &ep->wifi_loss_seen);
++		clear_bit(2, &ep->wifi_loss_seen);
++		dev_warn(pci->dev, "Wi-Fi recover: controller re-initialised in %d attempt(s), DBI id=%#x\n",
++			 attempt + 1, id);
++		goto out;
++	}
++	dev_err(pci->dev, "Wi-Fi recover: failed after %d attempt(s)\n", attempt);
++	goto out;
++
++rearm:
++	exynos7420_pcie_post_init(pp);
++	clear_bit(2, &ep->wifi_loss_seen);
++out:
++	ep->wifi_recovering = false;
++	mutex_unlock(&ep->wifi_recover_lock);
++}
++
+ static const struct dw_pcie_host_ops exynos7420_pcie_host_ops = {
+ 	.init = exynos7420_pcie_host_init,
+ 	.post_init = exynos7420_pcie_post_init,
+@@ -1362,6 +1451,9 @@
+ 			      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+ 		hrtimer_start(&ep->ltssm_timer, ktime_set(0, 1000000),
+ 			      HRTIMER_MODE_REL);
++		mutex_init(&ep->wifi_recover_lock);
++		INIT_DELAYED_WORK(&ep->wifi_recover_work,
++				  exynos7420_wifi_recover_work);
+ 	}
+ 
+ 	ep->perst_gpio = devm_gpiod_get_optional(dev, "perst", GPIOD_OUT_HIGH);
+@@ -1445,6 +1537,11 @@
+ {
+ 	struct exynos7420_pcie *ep = platform_get_drvdata(pdev);
+ 
++	if (ep->ch_num == 1) {
++		ep->wifi_removing = true;
++		cancel_delayed_work_sync(&ep->wifi_recover_work);
++		hrtimer_cancel(&ep->ltssm_timer);
++	}
+ 	dw_pcie_host_deinit(&ep->pci.pp);
+ 	devm_free_irq(&pdev->dev, ep->pci.pp.irq, ep);
+ 	exynos7420_pcie_stop_link(&ep->pci);

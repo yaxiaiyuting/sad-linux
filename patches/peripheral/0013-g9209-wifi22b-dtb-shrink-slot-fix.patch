@@ -1,0 +1,35 @@
+--- a/arch/arm64/boot/dts/exynos/exynos7420-zeroflte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos7420-zeroflte.dts
+@@ -179,10 +179,14 @@
+ 		 * clk_ignore_unused / pd_ignore_unused —— 与 simple-framebuffer 方案配套，
+ 		 *   避免关掉 bootloader 点亮屏幕时用到的时钟与电源域
+ 		 */
+-		bootargs = "console=tty0 maxcpus=1 loglevel=8 clk_ignore_unused pd_ignore_unused deferred_probe_timeout=0 rodata=off";
++		/*
++		 * bootargs 不再放这里：uniLoader 的 dsh_apply_user_command() 会整串
++		 * 重写 /chosen/bootargs（diag.c 里的 args[]）。这里的旧串从未生效，
++		 * 删掉可为 DTB 腾 ~120 字节 —— DTB 槽只有 40,960 字节，
++		 * 超了会覆盖 0x15DE800 处 uniLoader 内嵌的 initramfs gzip！
++		 */
+ 		/* 仪器化内核用：从 /chosen 读 loglevel 与 initcall 跳过列表 */
+ 		g9209,loglevel = <8>;
+-		g9209,skip = "";
+ 		#address-cells = <2>;
+ 		#size-cells = <2>;
+ 		ranges;
+@@ -1513,13 +1517,13 @@
+ 	};
+ 
+ 	/* 原厂 link reset：gpg2-2 func2，pull-up（常态）/ pull-down（复位脉冲） */
+-	pcie1_reset_clear: pcie1-reset-clear {
++	pcie1_reset_clear: p1rc {
+ 		samsung,pins = "gpg2-2";
+ 		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+ 		samsung,pin-pud = <EXYNOS_PIN_PULL_UP>;
+ 	};
+ 
+-	pcie1_link_reset: pcie1-link-reset {
++	pcie1_link_reset: p1lr {
+ 		samsung,pins = "gpg2-2";
+ 		samsung,pin-function = <EXYNOS_PIN_FUNC_2>;
+ 		samsung,pin-pud = <EXYNOS_PIN_PULL_DOWN>;
