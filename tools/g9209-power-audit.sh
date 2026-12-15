@@ -6,6 +6,20 @@ export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/0/bus
 FG=/sys/class/power_supply/max77843-fuelgauge
 CHG=/sys/class/power_supply/max77843-charger
 
+find_dpms_file() {
+    local d st
+    for d in /sys/class/drm/card*-*; do
+        [ -r "$d/dpms" ] || continue
+        st=$(cat "$d/status" 2>/dev/null || echo "")
+        [ "$st" = "connected" ] && { echo "$d/dpms"; return 0; }
+    done
+    for d in /sys/class/drm/card*-*; do
+        [ -r "$d/dpms" ] && { echo "$d/dpms"; return 0; }
+    done
+    echo "/sys/class/drm/card0-DPI-1/dpms"
+}
+DPMS_FILE=$(find_dpms_file)
+
 cur()  { cat $FG/current_now 2>/dev/null; }
 volt() { cat $FG/voltage_now 2>/dev/null; }
 cap()  { cat $FG/capacity 2>/dev/null; }
@@ -39,7 +53,7 @@ echo "  电量: $(cap)%   电压: $(( $(volt)/1000 )) mV"
 echo "  充电: $(cat $CHG/status 2>/dev/null) / limit=$(cat $CHG/input_current_limit 2>/dev/null)uA"
 echo "  MUIC: $(dmesg | grep -oE 'MUIC_chg_type=[0-9]+\([A-Z-]+\)' | tail -1)"
 echo "  CPU : $(cat /sys/devices/system/cpu/online)"
-echo "  DPMS: $(cat /sys/class/drm/card0-VGA-1/dpms)"
+echo "  DPMS: $(cat "$DPMS_FILE" 2>/dev/null || echo n/a) ($DPMS_FILE)"
 echo "  WiFi: $(iw dev wlp1s0 link 2>/dev/null | grep -oE 'signal: -[0-9]+ dBm' | head -1)"
 echo "  shell: $(pgrep -c 'gnome-shell$' 2>/dev/null || echo 0)"
 
@@ -49,7 +63,7 @@ echo "  $(stat_sample 40)"
 label "2. 灭屏（DPMS Off）"
 gdbus call --session --dest org.gnome.ScreenSaver --object-path /org/gnome/ScreenSaver --method org.gnome.ScreenSaver.Lock >/dev/null 2>&1
 sleep 6
-echo "  DPMS=$(cat /sys/class/drm/card0-VGA-1/dpms)"
+echo "  DPMS=$(cat "$DPMS_FILE" 2>/dev/null || echo n/a)"
 echo "  $(stat_sample 40)"
 
 label "3. 灭屏 + 只留 1 小核"
@@ -74,7 +88,7 @@ for c in 1 2 3 4 5 6 7; do echo 1 > /sys/devices/system/cpu/cpu$c/online 2>/dev/
 ip link set wlp1s0 up 2>/dev/null
 systemctl start gdm 2>/dev/null
 sleep 20
-echo "  shell=$(pgrep -c 'gnome-shell$' 2>/dev/null || echo 0) DPMS=$(cat /sys/class/drm/card0-VGA-1/dpms)"
+echo "  shell=$(pgrep -c 'gnome-shell$' 2>/dev/null || echo 0) DPMS=$(cat "$DPMS_FILE" 2>/dev/null || echo n/a)"
 echo "  $(stat_sample 20)"
 
 echo ""

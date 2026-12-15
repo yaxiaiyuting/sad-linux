@@ -1,0 +1,266 @@
+From 1a3606156376aab1b3ffced8279d002ae2d9476b Mon Sep 17 00:00:00 2001
+From: AGY <agy@local>
+Date: Tue, 15 Dec 2026 14:59:41 +0000
+Subject: [PATCH] drm/panfrost: reclaim idle tiler heap pages under memory
+ pressure
+
+---
+ drivers/gpu/drm/panfrost/panfrost_device.h    |  1 +
+ drivers/gpu/drm/panfrost/panfrost_drv.c       |  2 +
+ drivers/gpu/drm/panfrost/panfrost_gem.c       | 11 +++
+ drivers/gpu/drm/panfrost/panfrost_gem.h       |  2 +
+ .../gpu/drm/panfrost/panfrost_gem_shrinker.c  | 91 +++++++++++++++++++
+ drivers/gpu/drm/panfrost/panfrost_job.c       |  2 +
+ drivers/gpu/drm/panfrost/panfrost_mmu.c       |  1 +
+ 7 files changed, 110 insertions(+)
+
+diff --git a/drivers/gpu/drm/panfrost/panfrost_device.h b/drivers/gpu/drm/panfrost/panfrost_device.h
+index 63452fe..2cdb2d1 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_device.h
++++ b/drivers/gpu/drm/panfrost/panfrost_device.h
+@@ -171,6 +171,7 @@ struct panfrost_device {
+ 
+ 	struct mutex shrinker_lock;
+ 	struct list_head shrinker_list;
++	struct list_head heap_list;
+ 	struct shrinker *shrinker;
+ 
+ 	struct panfrost_devfreq pfdevfreq;
+diff --git a/drivers/gpu/drm/panfrost/panfrost_drv.c b/drivers/gpu/drm/panfrost/panfrost_drv.c
+index eeda113..f6e1ed3 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_drv.c
++++ b/drivers/gpu/drm/panfrost/panfrost_drv.c
+@@ -226,6 +226,8 @@ panfrost_lookup_bos(struct drm_device *dev,
+ 		}
+ 
+ 		atomic_inc(&bo->gpu_usecount);
++		if (bo->is_heap)
++			WRITE_ONCE(bo->heap_last_used, jiffies);
+ 		job->mappings[i] = mapping;
+ 	}
+ 
+diff --git a/drivers/gpu/drm/panfrost/panfrost_gem.c b/drivers/gpu/drm/panfrost/panfrost_gem.c
+index 0457e73..1841890 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_gem.c
++++ b/drivers/gpu/drm/panfrost/panfrost_gem.c
+@@ -89,6 +89,7 @@ static void panfrost_gem_free_object(struct drm_gem_object *obj)
+ 	 */
+ 	mutex_lock(&pfdev->shrinker_lock);
+ 	list_del_init(&bo->base.madv_list);
++	list_del_init(&bo->heap_node);
+ 	mutex_unlock(&pfdev->shrinker_lock);
+ 
+ 	/*
+@@ -446,6 +447,7 @@ struct drm_gem_object *panfrost_gem_create_object(struct drm_device *dev, size_t
+ 		return ERR_PTR(-ENOMEM);
+ 
+ 	INIT_LIST_HEAD(&obj->mappings.list);
++	INIT_LIST_HEAD(&obj->heap_node);
+ 	mutex_init(&obj->mappings.lock);
+ 	obj->base.base.funcs = &panfrost_gem_funcs;
+ 	obj->base.map_wc = !pfdev->coherent;
+@@ -506,6 +508,15 @@ panfrost_gem_create(struct drm_device *dev, size_t size, u32 flags)
+ 	bo->wb_mmap = !!(flags & PANFROST_BO_WB_MMAP);
+ 	bo->base.map_wc = should_map_wc(bo);
+ 
++	if (bo->is_heap) {
++		struct panfrost_device *pfdev = to_panfrost_device(dev);
++
++		bo->heap_last_used = jiffies;
++		mutex_lock(&pfdev->shrinker_lock);
++		list_add_tail(&bo->heap_node, &pfdev->heap_list);
++		mutex_unlock(&pfdev->shrinker_lock);
++	}
++
+ 	return bo;
+ }
+ 
+diff --git a/drivers/gpu/drm/panfrost/panfrost_gem.h b/drivers/gpu/drm/panfrost/panfrost_gem.h
+index 3008afc..c8e6038 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_gem.h
++++ b/drivers/gpu/drm/panfrost/panfrost_gem.h
+@@ -80,6 +80,8 @@ struct panfrost_gem_object {
+ 	 * Object chunk size currently mapped onto physical memory
+ 	 */
+ 	size_t heap_rss_size;
++	struct list_head heap_node;
++	unsigned long heap_last_used;
+ 
+ 	/**
+ 	 * @label: BO tagging fields. The label can be assigned within the
+diff --git a/drivers/gpu/drm/panfrost/panfrost_gem_shrinker.c b/drivers/gpu/drm/panfrost/panfrost_gem_shrinker.c
+index 72cd7a1..0bf9449 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_gem_shrinker.c
++++ b/drivers/gpu/drm/panfrost/panfrost_gem_shrinker.c
+@@ -6,7 +6,12 @@
+  * Author: Rob Clark <robdclark@gmail.com>
+  */
+ 
++#include <linux/dma-mapping.h>
++#include <linux/dma-resv.h>
++#include <linux/jiffies.h>
+ #include <linux/list.h>
++#include <linux/pagemap.h>
++#include <linux/shmem_fs.h>
+ 
+ #include <drm/drm_device.h>
+ #include <drm/drm_gem_shmem_helper.h>
+@@ -15,11 +20,27 @@
+ #include "panfrost_gem.h"
+ #include "panfrost_mmu.h"
+ 
++/* Only reclaim tiler heap backing pages after the BO has been idle with
++ * zero in-flight jobs for >= 2s, guaranteeing no pending vertex->fragment
++ * pair still references the polygon list. Future jobs re-fault 2 MiB
++ * chunks transparently via panfrost_mmu_map_fault_addr().
++ */
++#define PANFROST_HEAP_SHRINK_IDLE_JIFFIES	(2 * HZ)
++
++static bool panfrost_gem_heap_is_shrinkable(struct panfrost_gem_object *bo)
++{
++	return bo->is_heap && READ_ONCE(bo->heap_rss_size) > 0 &&
++	       !atomic_read(&bo->gpu_usecount) &&
++	       time_after(jiffies, READ_ONCE(bo->heap_last_used) +
++			  PANFROST_HEAP_SHRINK_IDLE_JIFFIES);
++}
++
+ static unsigned long
+ panfrost_gem_shrinker_count(struct shrinker *shrinker, struct shrink_control *sc)
+ {
+ 	struct panfrost_device *pfdev = shrinker->private_data;
+ 	struct drm_gem_shmem_object *shmem;
++	struct panfrost_gem_object *bo;
+ 	unsigned long count = 0;
+ 
+ 	if (!mutex_trylock(&pfdev->shrinker_lock))
+@@ -30,11 +51,73 @@ panfrost_gem_shrinker_count(struct shrinker *shrinker, struct shrink_control *sc
+ 			count += shmem->base.size >> PAGE_SHIFT;
+ 	}
+ 
++	list_for_each_entry(bo, &pfdev->heap_list, heap_node) {
++		if (panfrost_gem_heap_is_shrinkable(bo))
++			count += READ_ONCE(bo->heap_rss_size) >> PAGE_SHIFT;
++	}
++
+ 	mutex_unlock(&pfdev->shrinker_lock);
+ 
+ 	return count;
+ }
+ 
++static unsigned long panfrost_gem_purge_heap(struct panfrost_gem_object *bo)
++{
++	struct drm_gem_object *obj = &bo->base.base;
++	struct panfrost_device *pfdev = to_panfrost_device(obj->dev);
++	struct panfrost_gem_mapping *mapping;
++	unsigned long freed = 0;
++
++	if (!panfrost_gem_heap_is_shrinkable(bo))
++		return 0;
++
++	if (!mutex_trylock(&bo->mappings.lock))
++		return 0;
++
++	if (!dma_resv_trylock(obj->resv))
++		goto unlock_mappings;
++
++	if (!panfrost_gem_heap_is_shrinkable(bo) ||
++	    !dma_resv_test_signaled(obj->resv, DMA_RESV_USAGE_BOOKKEEP))
++		goto unlock_resv;
++
++	/* Unmap GPU page tables while keeping mapping->mmnode VA reserved. */
++	list_for_each_entry(mapping, &bo->mappings.list, node) {
++		if (mapping->active)
++			panfrost_mmu_unmap(mapping);
++	}
++
++	if (bo->sgts) {
++		int i;
++		int n_sgt = obj->size / SZ_2M;
++
++		for (i = 0; i < n_sgt; i++) {
++			if (bo->sgts[i].sgl) {
++				dma_unmap_sgtable(pfdev->base.dev, &bo->sgts[i],
++						  DMA_BIDIRECTIONAL, 0);
++				sg_free_table(&bo->sgts[i]);
++			}
++		}
++		kvfree(bo->sgts);
++		bo->sgts = NULL;
++	}
++
++	if (bo->base.pages)
++		drm_gem_shmem_put_pages_locked(&bo->base);
++
++	shmem_truncate_range(file_inode(obj->filp), 0, (loff_t)-1);
++	invalidate_mapping_pages(file_inode(obj->filp)->i_mapping, 0, (loff_t)-1);
++
++	freed = bo->heap_rss_size >> PAGE_SHIFT;
++	WRITE_ONCE(bo->heap_rss_size, 0);
++
++unlock_resv:
++	dma_resv_unlock(obj->resv);
++unlock_mappings:
++	mutex_unlock(&bo->mappings.lock);
++	return freed;
++}
++
+ static bool panfrost_gem_purge(struct drm_gem_object *obj)
+ {
+ 	struct drm_gem_shmem_object *shmem = to_drm_gem_shmem_obj(obj);
+@@ -66,6 +149,7 @@ panfrost_gem_shrinker_scan(struct shrinker *shrinker, struct shrink_control *sc)
+ {
+ 	struct panfrost_device *pfdev = shrinker->private_data;
+ 	struct drm_gem_shmem_object *shmem, *tmp;
++	struct panfrost_gem_object *bo;
+ 	unsigned long freed = 0;
+ 
+ 	if (!mutex_trylock(&pfdev->shrinker_lock))
+@@ -81,6 +165,12 @@ panfrost_gem_shrinker_scan(struct shrinker *shrinker, struct shrink_control *sc)
+ 		}
+ 	}
+ 
++	list_for_each_entry(bo, &pfdev->heap_list, heap_node) {
++		if (freed >= sc->nr_to_scan)
++			break;
++		freed += panfrost_gem_purge_heap(bo);
++	}
++
+ 	mutex_unlock(&pfdev->shrinker_lock);
+ 
+ 	if (freed > 0)
+@@ -99,6 +189,7 @@ int panfrost_gem_shrinker_init(struct panfrost_device *pfdev)
+ {
+ 	mutex_init(&pfdev->shrinker_lock);
+ 	INIT_LIST_HEAD(&pfdev->shrinker_list);
++	INIT_LIST_HEAD(&pfdev->heap_list);
+ 
+ 	pfdev->shrinker = shrinker_alloc(0, "drm-panfrost");
+ 	if (!pfdev->shrinker)
+diff --git a/drivers/gpu/drm/panfrost/panfrost_job.c b/drivers/gpu/drm/panfrost/panfrost_job.c
+index 3a46dd6..00f3e2f 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_job.c
++++ b/drivers/gpu/drm/panfrost/panfrost_job.c
+@@ -364,6 +364,8 @@ static void panfrost_job_cleanup(struct kref *ref)
+ 			if (!job->mappings[i])
+ 				break;
+ 
++			if (job->mappings[i]->obj->is_heap)
++				WRITE_ONCE(job->mappings[i]->obj->heap_last_used, jiffies);
+ 			atomic_dec(&job->mappings[i]->obj->gpu_usecount);
+ 			panfrost_gem_mapping_put(job->mappings[i]);
+ 		}
+diff --git a/drivers/gpu/drm/panfrost/panfrost_mmu.c b/drivers/gpu/drm/panfrost/panfrost_mmu.c
+index faa6264..e3b7693 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_mmu.c
++++ b/drivers/gpu/drm/panfrost/panfrost_mmu.c
+@@ -698,6 +698,7 @@ static int panfrost_mmu_map_fault_addr(struct panfrost_device *pfdev, int as,
+ 
+ 	bomapping->active = true;
+ 	bo->heap_rss_size += SZ_2M;
++	WRITE_ONCE(bo->heap_last_used, jiffies);
+ 
+ 	dev_dbg(pfdev->base.dev, "mapped page fault @ AS%d %llx", as, addr);
+ 
+-- 
+2.56.1
+

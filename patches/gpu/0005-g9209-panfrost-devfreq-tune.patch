@@ -1,0 +1,41 @@
+From 914cb11c6281121305e2fccda18609dae8288879 Mon Sep 17 00:00:00 2001
+From: AGY <agy@local>
+Date: Tue, 15 Dec 2026 14:59:57 +0000
+Subject: [PATCH] drm/panfrost: tune simple_ondemand devfreq thresholds for
+ 60Hz 2K compositing
+
+---
+ drivers/gpu/drm/panfrost/panfrost_devfreq.c | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/panfrost/panfrost_devfreq.c b/drivers/gpu/drm/panfrost/panfrost_devfreq.c
+index dc3073b..e83c2bb 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_devfreq.c
++++ b/drivers/gpu/drm/panfrost/panfrost_devfreq.c
+@@ -396,7 +396,7 @@ static int panfrost_devfreq_get_dev_status(struct device *dev,
+ 
+ static struct devfreq_dev_profile panfrost_devfreq_profile = {
+ 	.timer = DEVFREQ_TIMER_DELAYED,
+-	.polling_ms = 50, /* ~3 frames */
++	.polling_ms = 25, /* ~1.5 frames at 60 Hz for prompt ramp-up */
+ 	.target = panfrost_devfreq_target,
+ 	.get_dev_status = panfrost_devfreq_get_dev_status,
+ };
+@@ -521,9 +521,12 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
+ 
+ 	/*
+ 	 * Setup default thresholds for the simple_ondemand governor.
+-	 * The values are chosen based on experiments.
++	 * On Exynos 7420 (1440x2560), 266->700 MHz shares 900 mV and GPU
++	 * runtime-suspends aggressively after 50 ms idle. Lowering upthreshold
++	 * to 20% lets sparse 60 Hz desktop compositing ramp cleanly instead of
++	 * stalling at 266 MHz.
+ 	 */
+-	pfdevfreq->gov_data.upthreshold = 45;
++	pfdevfreq->gov_data.upthreshold = 20;
+ 	pfdevfreq->gov_data.downdifferential = 5;
+ 
+ 	devfreq = devm_devfreq_add_device(dev, &panfrost_devfreq_profile,
+-- 
+2.56.1
+

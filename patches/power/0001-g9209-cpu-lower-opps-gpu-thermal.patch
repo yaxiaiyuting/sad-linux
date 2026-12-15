@@ -1,0 +1,124 @@
+From c99384cec485a73250e076e25a7a965c206755df Mon Sep 17 00:00:00 2001
+From: AGY <agy@local>
+Date: Tue, 15 Dec 2026 15:03:00 +0000
+Subject: [PATCH] arm64: dts: exynos7420-zeroflte: add lower CPU OPPs
+ (600/800MHz) and GPU thermal cooling
+
+---
+ arch/arm64/boot/dts/exynos/exynos7.dtsi       | 34 +++++++++++--------
+ .../boot/dts/exynos/exynos7420-zeroflte.dts   |  7 ++--
+ 2 files changed, 25 insertions(+), 16 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos7.dtsi b/arch/arm64/boot/dts/exynos/exynos7.dtsi
+index 5cb7742..76ee3be 100644
+--- a/arch/arm64/boot/dts/exynos/exynos7.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos7.dtsi
+@@ -258,37 +258,38 @@ cluster_atlas_opp: opp-table-atlas {
+ 			compatible = "operating-points-v2";
+ 			opp-shared;
+ 
+-			opp-1200000000 {
++			/* 800MHz uses same 1600MHz VCO (M=200,P=3) with S=1 divider */
++			o800 {
++				opp-hz = /bits/ 64 <800000000>;
++				opp-microvolt = <925000>;
++			};
++			o1200 {
+ 				opp-hz = /bits/ 64 <1200000000>;
+ 				opp-microvolt = <925000>;
+ 			};
+-			opp-1400000000 {
++			o1400 {
+ 				opp-hz = /bits/ 64 <1400000000>;
+ 				opp-microvolt = <1000000>;
+ 			};
+ 			/* DSH 2026-10-26: 放开到 2100MHz。
+ 			 * 电压由 cpufreq-dt/OPP 自己按 opp-microvolt 调（升频前先升压），
+ 			 * 走 drivers/regulator/dsh-s2mps15-cpu.c（BUCK2/buck2 = vdd_atlas）。
+-			 * 默认 governor = powersave，开机只跑 1200MHz/925mV，安全。
++			 * 默认 governor = powersave，开机只跑 800MHz/925mV，安全。
+ 			 * 注意：cpu-dvfs-boost.service 已停用，它会固定 1050mV 并切
+ 			 * performance，和 OPP 调压打架。 */
+-			opp-1600000000 {
++			o1600 {
+ 				opp-hz = /bits/ 64 <1600000000>;
+ 				opp-microvolt = <1100000>;
+ 			};
+-			opp-1800000000 {
++			o1800 {
+ 				opp-hz = /bits/ 64 <1800000000>;
+ 				opp-microvolt = <1150000>;
+ 			};
+-			opp-1896000000 {
+-				opp-hz = /bits/ 64 <1896000000>;
+-				opp-microvolt = <1160000>;
+-			};
+-			opp-2000000000 {
++			o2000 {
+ 				opp-hz = /bits/ 64 <2000000000>;
+ 				opp-microvolt = <1200000>;
+ 			};
+-			opp-2100000000 {
++			o2100 {
+ 				opp-hz = /bits/ 64 <2100000000>;
+ 				opp-microvolt = <1250000>;
+ 			};
+@@ -298,15 +299,20 @@ cluster_apollo_opp: opp-table-apollo {
+ 			compatible = "operating-points-v2";
+ 			opp-shared;
+ 
+-			opp-1000000000 {
++			/* 600MHz uses same 1200MHz VCO (M=100,P=2) with S=1 divider */
++			o600 {
++				opp-hz = /bits/ 64 <600000000>;
++				opp-microvolt = <1000000>;
++			};
++			o1000 {
+ 				opp-hz = /bits/ 64 <1000000000>;
+ 				opp-microvolt = <1000000>;
+ 			};
+-			opp-1200000000 {
++			o1200 {
+ 				opp-hz = /bits/ 64 <1200000000>;
+ 				opp-microvolt = <1062500>;
+ 			};
+-			opp-1400000000 {
++			o1400 {
+ 				opp-hz = /bits/ 64 <1400000000>;
+ 				opp-microvolt = <1100000>;
+ 			};
+diff --git a/arch/arm64/boot/dts/exynos/exynos7420-zeroflte.dts b/arch/arm64/boot/dts/exynos/exynos7420-zeroflte.dts
+index aa99143..168ab39 100644
+--- a/arch/arm64/boot/dts/exynos/exynos7420-zeroflte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos7420-zeroflte.dts
+@@ -2123,6 +2123,7 @@ sound: sound {
+ 
+ &cpu_atlas0  { #cooling-cells = <2>; };	/* Cortex-A57 ×4（policy1） */
+ &cpu_apollo0 { #cooling-cells = <2>; };	/* Cortex-A53 ×4（policy0） */
++&gpu         { #cooling-cells = <2>; };	/* Mali-T760 devfreq cooling */
+ 
+ &atlas_thermal {
+ 	/*
+@@ -2145,7 +2146,8 @@ map1 {
+ 		map2 {
+ 			trip = <&cpu_alert2>;
+ 			cooling-device = <&cpu_atlas0 0 THERMAL_NO_LIMIT>,
+-					 <&cpu_apollo0 0 THERMAL_NO_LIMIT>;
++					 <&cpu_apollo0 0 THERMAL_NO_LIMIT>,
++					 <&gpu 0 THERMAL_NO_LIMIT>;
+ 		};
+ 		map3 {
+ 			trip = <&cpu_alert3>;
+@@ -2155,7 +2157,8 @@ map3 {
+ 		map4 {
+ 			trip = <&cpu_alert4>;
+ 			cooling-device = <&cpu_atlas0 0 THERMAL_NO_LIMIT>,
+-					 <&cpu_apollo0 0 THERMAL_NO_LIMIT>;
++					 <&cpu_apollo0 0 THERMAL_NO_LIMIT>,
++					 <&gpu 0 THERMAL_NO_LIMIT>;
+ 		};
+ 		map5 {
+ 			trip = <&cpu_alert5>;
+-- 
+2.56.1
+

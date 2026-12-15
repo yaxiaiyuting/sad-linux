@@ -16,7 +16,7 @@ cat > /etc/environment << 'ENV'
 # 注意：GTK 4.8（Debian 12）只认 gl / vulkan / cairo 三个值，
 #       ngl 是 GTK 4.14+ 才有的，写 ngl 会报
 #       "Gsk-WARNING: Unrecognized renderer \"ngl\"" 并退回 cairo。
-GSK_RENDERER=gl
+GSK_RENDERER=ngl
 
 # PAN_MESA_DEBUG 取舍（2026-10-20 实测，详见
 # 文档/05-专项/panfrost-AFBC深度研究-20261020.md）：
@@ -37,7 +37,7 @@ cat > /etc/systemd/system/gdm.service.d/50-g9209-render.conf << 'DROP'
 [Service]
 # 必须与 /etc/environment 保持一致：两处都写 noafbc,nocrc。
 # （pam_env 会覆盖 systemd 的 Environment=，两处不一致时排查会非常迷惑）
-Environment=GSK_RENDERER=gl
+Environment=GSK_RENDERER=ngl
 Environment=PAN_MESA_DEBUG=noafbc,nocrc
 DROP
 

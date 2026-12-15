@@ -1,0 +1,344 @@
+From 7dd85ebd4867ffb02ebb212e6baf100f3caf0c89 Mon Sep 17 00:00:00 2001
+From: AGY <agy@local>
+Date: Tue, 15 Dec 2026 15:01:14 +0000
+Subject: [PATCH] input/stmfts + regulator/s2mps15: move G9209 touch power and
+ 2s reset into kernel
+
+---
+ .../exynos/exynos7420-zeroflte-camera.dtsi    |   2 +-
+ .../boot/dts/exynos/exynos7420-zeroflte.dts   |  17 ++-
+ drivers/input/touchscreen/stmfts.c            | 138 +++++++++++++++++-
+ drivers/regulator/dsh-s2mps15-cpu.c           |  15 +-
+ 4 files changed, 158 insertions(+), 14 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos7420-zeroflte-camera.dtsi b/arch/arm64/boot/dts/exynos/exynos7420-zeroflte-camera.dtsi
+index a656915..5b40892 100644
+--- a/arch/arm64/boot/dts/exynos/exynos7420-zeroflte-camera.dtsi
++++ b/arch/arm64/boot/dts/exynos/exynos7420-zeroflte-camera.dtsi
+@@ -38,7 +38,7 @@ regulators {
+ 			cam_ldo14: ldo14 { CAM_RAIL(2800000) };
+ 			cam_ldo15: ldo15 { CAM_RAIL(2800000) };
+ 			ldo16 { CAM_RAIL(3000000) KEEP_BOOT_RAIL };
+-			reg_tsp_avdd: ldo17 { CAM_RAIL(3300000) KEEP_BOOT_RAIL };
++			reg_tsp_avdd: ldo17 { CAM_RAIL(3300000) regulator-boot-on; };
+ 			ldo18 {};
+ 		};
+ 	};
+diff --git a/arch/arm64/boot/dts/exynos/exynos7420-zeroflte.dts b/arch/arm64/boot/dts/exynos/exynos7420-zeroflte.dts
+index 15272ec..aa99143 100644
+--- a/arch/arm64/boot/dts/exynos/exynos7420-zeroflte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos7420-zeroflte.dts
+@@ -135,13 +135,9 @@ fsys0_mmc2: clock-fsys0-mmc2 {
+ 	 *   tsp_io   = s2mps15 LDO15 1.85V（mainline s2mps11 驱动支持）
+ 	 *   tsp_avdd = s2mpb02 LDO17 3.3V
+ 	 */
+-	reg_tsp_io: regulator-tsp-io {
+-		compatible = "regulator-fixed";
+-		regulator-name = "tsp_io";
+-		regulator-min-microvolt = <1850000>;
+-		regulator-max-microvolt = <1850000>;
+-		regulator-always-on;
+-	};
++	/*
++	 * tsp_io 已迁至 pmic_cpu (dsh,s2mps15-cpu-regulators @ 0x66) 真实 LDO15 子节点。
++	 */
+ 
+ 	/*
+ 	 * DSH 2026-10-21: 音频 codec (WM1840/CS47L85) 的两路供电。
+@@ -1078,6 +1074,13 @@ cpu_buck_apollo: buck3 {
+ 				regulator-ramp-delay = <12000>;
+ 			};
+ 
++			/* 触摸屏 IO 供电 tsp_io 1.85V (S2MPS15 LDO15, reg 0x42) */
++			reg_tsp_io: ldo15 {
++				regulator-min-microvolt = <1850000>;
++				regulator-max-microvolt = <1850000>;
++				regulator-boot-on;
++			};
++
+ 			/* WM1840 / CS47L85 真实 PMIC 供电轨（实测 ID=0x12: LDO16=0x43, LDO26=0x4c） */
+ 			ldo16_reg: ldo16 {
+ 				regulator-name = "VCC_1.8V_CODEC_PMIC";
+diff --git a/drivers/input/touchscreen/stmfts.c b/drivers/input/touchscreen/stmfts.c
+index 97c0294..008c0aa 100644
+--- a/drivers/input/touchscreen/stmfts.c
++++ b/drivers/input/touchscreen/stmfts.c
+@@ -16,6 +16,7 @@
+ #include <linux/module.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/workqueue.h>
+ 
+ /* I2C commands */
+ #define STMFTS_READ_INFO			0x80
+@@ -82,6 +83,9 @@ struct stmfts_data {
+ 	struct gpio_desc *reset_gpio;
+ 	struct led_classdev led_cdev;
+ 	struct mutex mutex;
++	struct mutex power_lock;
++	struct work_struct recover_work;
++	unsigned int err_count;
+ 
+ 	struct touchscreen_properties prop;
+ 
+@@ -307,11 +311,17 @@ static irqreturn_t stmfts_irq_handler(int irq, void *dev)
+ 	guard(mutex)(&sdata->mutex);
+ 
+ 	err = stmfts_read_events(sdata);
+-	if (unlikely(err))
++	if (unlikely(err)) {
+ 		dev_err(&sdata->client->dev,
+ 			"failed to read events: %d\n", err);
+-	else
++		if (!sdata->reset_gpio && ++sdata->err_count >= 3) {
++			sdata->err_count = 0;
++			schedule_work(&sdata->recover_work);
++		}
++	} else {
++		sdata->err_count = 0;
+ 		stmfts_parse_events(sdata);
++	}
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -333,16 +343,37 @@ static int stmfts_command(struct stmfts_data *sdata, const u8 cmd)
+ 	return 0;
+ }
+ 
++static int stmfts_repower_recover(struct stmfts_data *sdata);
++
+ static int stmfts_input_open(struct input_dev *dev)
+ {
+ 	struct stmfts_data *sdata = input_get_drvdata(dev);
+ 	int err;
+ 
+ 	err = pm_runtime_resume_and_get(&sdata->client->dev);
++	if (err && !sdata->reset_gpio) {
++		dev_warn(&sdata->client->dev,
++			 "resume failed (%d) on open, power-cycling touch\n", err);
++		err = stmfts_repower_recover(sdata);
++		if (!err)
++			err = pm_runtime_resume_and_get(&sdata->client->dev);
++	}
+ 	if (err)
+ 		return err;
+ 
+ 	err = i2c_smbus_write_byte(sdata->client, STMFTS_MS_MT_SENSE_ON);
++	if (err && !sdata->reset_gpio) {
++		dev_warn(&sdata->client->dev,
++			 "MT_SENSE_ON failed (%d), power-cycling touch\n", err);
++		err = stmfts_repower_recover(sdata);
++		if (!err) {
++			err = i2c_smbus_write_byte(sdata->client,
++						   STMFTS_SLEEP_OUT);
++			if (!err)
++				err = i2c_smbus_write_byte(sdata->client,
++							   STMFTS_MS_MT_SENSE_ON);
++		}
++	}
+ 	if (err) {
+ 		pm_runtime_put_sync(&sdata->client->dev);
+ 		return err;
+@@ -505,6 +536,21 @@ static ssize_t stmfts_sysfs_hover_enable_write(struct device *dev,
+ 	return len;
+ }
+ 
++static ssize_t stmfts_sysfs_repower_write(struct device *dev,
++					  struct device_attribute *attr,
++					  const char *buf, size_t len)
++{
++	struct stmfts_data *sdata = dev_get_drvdata(dev);
++	unsigned long val;
++	int err;
++
++	if (kstrtoul(buf, 0, &val) || !val)
++		return -EINVAL;
++
++	err = stmfts_repower_recover(sdata);
++	return err ? err : len;
++}
++
+ static DEVICE_ATTR(chip_id, 0444, stmfts_sysfs_chip_id, NULL);
+ static DEVICE_ATTR(chip_version, 0444, stmfts_sysfs_chip_version, NULL);
+ static DEVICE_ATTR(fw_ver, 0444, stmfts_sysfs_fw_ver, NULL);
+@@ -513,6 +559,7 @@ static DEVICE_ATTR(config_version, 0444, stmfts_sysfs_config_version, NULL);
+ static DEVICE_ATTR(status, 0444, stmfts_sysfs_read_status, NULL);
+ static DEVICE_ATTR(hover_enable, 0644, stmfts_sysfs_hover_enable_read,
+ 					stmfts_sysfs_hover_enable_write);
++static DEVICE_ATTR(repower, 0200, NULL, stmfts_sysfs_repower_write);
+ 
+ static struct attribute *stmfts_sysfs_attrs[] = {
+ 	&dev_attr_chip_id.attr,
+@@ -522,6 +569,7 @@ static struct attribute *stmfts_sysfs_attrs[] = {
+ 	&dev_attr_config_version.attr,
+ 	&dev_attr_status.attr,
+ 	&dev_attr_hover_enable.attr,
++	&dev_attr_repower.attr,
+ 	NULL
+ };
+ ATTRIBUTE_GROUPS(stmfts_sysfs);
+@@ -587,7 +635,7 @@ static int stmfts_configure(struct stmfts_data *sdata)
+ 	return 0;
+ }
+ 
+-static int stmfts_power_on(struct stmfts_data *sdata)
++static int stmfts_power_on_once(struct stmfts_data *sdata, unsigned int settle_ms)
+ {
+ 	int err;
+ 
+@@ -598,9 +646,10 @@ static int stmfts_power_on(struct stmfts_data *sdata)
+ 
+ 	/*
+ 	 * The datasheet does not specify the power on time, but considering
+-	 * that the reset time is < 10ms, I sleep 20ms to be sure
++	 * that the reset time is < 10ms, sleep settle_ms (20ms normally,
++	 * 200ms after a full rail power-cycle).
+ 	 */
+-	msleep(20);
++	msleep(settle_ms);
+ 
+ 	if (sdata->reset_gpio)
+ 		stmfts_reset(sdata);
+@@ -633,6 +682,28 @@ static int stmfts_power_on(struct stmfts_data *sdata)
+ 	return err;
+ }
+ 
++static int stmfts_power_on(struct stmfts_data *sdata)
++{
++	int err;
++
++	err = stmfts_power_on_once(sdata, 20);
++	if (!err || sdata->reset_gpio)
++		return err;
++
++	/*
++	 * Boards without a dedicated reset GPIO (e.g. SM-G9209) leave the IC
++	 * powered by the bootloader in a stale state where SYSTEM_RESET times
++	 * out (-110). Regulators were already disabled by the failed attempt
++	 * above; hold rails off for 2s to discharge internal capacitance, then
++	 * cold-boot the controller once.
++	 */
++	dev_warn(&sdata->client->dev,
++		 "initial power_on failed (%d), doing 2s rail power-cycle\n",
++		 err);
++	msleep(2000);
++	return stmfts_power_on_once(sdata, 200);
++}
++
+ static void stmfts_power_off(void *data)
+ {
+ 	struct stmfts_data *sdata = data;
+@@ -650,6 +721,58 @@ static void stmfts_power_off(void *data)
+ 	sdata->powered = false;
+ }
+ 
++static int stmfts_repower_recover(struct stmfts_data *sdata)
++{
++	int err;
++	bool was_running, hover;
++
++	mutex_lock(&sdata->power_lock);
++
++	dev_info(&sdata->client->dev, "power-cycling touch rails (2s off)\n");
++	stmfts_power_off(sdata);
++	msleep(2000);
++
++	err = stmfts_power_on_once(sdata, 200);
++	if (err) {
++		dev_err(&sdata->client->dev,
++			"touch repower recovery failed: %d\n", err);
++		goto out;
++	}
++
++	scoped_guard(mutex, &sdata->mutex) {
++		was_running = sdata->running;
++		hover = sdata->hover_enabled;
++		sdata->err_count = 0;
++	}
++
++	if (was_running) {
++		err = i2c_smbus_write_byte(sdata->client, STMFTS_SLEEP_OUT);
++		if (!err)
++			err = i2c_smbus_write_byte(sdata->client,
++						   STMFTS_MS_MT_SENSE_ON);
++		if (!err && hover)
++			(void)i2c_smbus_write_byte(sdata->client,
++						   STMFTS_SS_HOVER_SENSE_ON);
++		if (!err && sdata->use_key)
++			(void)i2c_smbus_write_byte(sdata->client,
++						   STMFTS_MS_KEY_SENSE_ON);
++	}
++
++	if (!err)
++		dev_info(&sdata->client->dev, "touch repower recovery OK\n");
++out:
++	mutex_unlock(&sdata->power_lock);
++	return err;
++}
++
++static void stmfts_recover_work_fn(struct work_struct *work)
++{
++	struct stmfts_data *sdata =
++		container_of(work, struct stmfts_data, recover_work);
++
++	stmfts_repower_recover(sdata);
++}
++
+ static int stmfts_enable_led(struct stmfts_data *sdata)
+ {
+ 	int err;
+@@ -695,6 +818,8 @@ static int stmfts_probe(struct i2c_client *client)
+ 
+ 	sdata->client = client;
+ 	mutex_init(&sdata->mutex);
++	mutex_init(&sdata->power_lock);
++	INIT_WORK(&sdata->recover_work, stmfts_recover_work_fn);
+ 	init_completion(&sdata->cmd_done);
+ 
+ 	err = devm_regulator_bulk_get_const(dev,
+@@ -795,6 +920,9 @@ static int stmfts_probe(struct i2c_client *client)
+ 
+ static void stmfts_remove(struct i2c_client *client)
+ {
++	struct stmfts_data *sdata = i2c_get_clientdata(client);
++
++	cancel_work_sync(&sdata->recover_work);
+ 	pm_runtime_disable(&client->dev);
+ }
+ 
+diff --git a/drivers/regulator/dsh-s2mps15-cpu.c b/drivers/regulator/dsh-s2mps15-cpu.c
+index 932fea8..d823cc5 100644
+--- a/drivers/regulator/dsh-s2mps15-cpu.c
++++ b/drivers/regulator/dsh-s2mps15-cpu.c
+@@ -106,6 +106,19 @@ static const struct dsh_rail_info dsh_rails[] = {
+ 		.min_uv = 400000,
+ 		.step_uv = 6250,
+ 	},
++	{
++		.of_name = "ldo15",
++		.supply_name = "tsp_io",
++		.ctrl1 = 0x42,
++		.ctrl2 = 0x42,
++		.is_ldo = true,
++		.ranges = s2mps15_ldo_min3_step2_ranges,
++		.n_ranges = ARRAY_SIZE(s2mps15_ldo_min3_step2_ranges),
++		.n_voltages = 64,
++		.vsel_mask = S2MPS15_LDO_VSEL_MASK,
++		.min_uv = 700000,
++		.step_uv = 25000,
++	},
+ 	{
+ 		.of_name = "ldo16",
+ 		.supply_name = "VCC_1.8V_CODEC_PMIC",
+@@ -348,7 +361,7 @@ static int dsh_probe(struct i2c_client *client)
+ 				 (v & S2MPS15_REG_EN_MASK) == S2MPS15_REG_EN_ON);
+ 	}
+ 
+-	dev_info(dev, "S2MPS15 供电轨就绪（BUCK2/3 + LDO16/26）\n");
++	dev_info(dev, "S2MPS15 供电轨就绪（BUCK2/3 + LDO15/16/26）\n");
+ 	return 0;
+ }
+ 
+-- 
+2.56.1
+
