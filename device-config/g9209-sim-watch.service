@@ -1,0 +1,14 @@
+[Unit]
+Description=SM-G9209 Event-Driven SIM Hotplug Watcher (QMI UIM -> Modem/VoLTE Rescue)
+After=g9209-modem.service g9209-volte.service
+Wants=g9209-modem.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -u /usr/local/bin/g9209-sim-watch.py
+Restart=always
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

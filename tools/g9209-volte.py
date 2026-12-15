@@ -823,6 +823,8 @@ class VolteDaemon:
         self.pani = "3GPP-E-UTRAN-FDD; utran-cell-id-3gpp=46011ca040c9e95f9"
 
         self.ctnet_ip4 = None
+        self.ctnet_pfx4 = 0
+        self.ctnet_gw4 = ""
         self.ue_ip6 = None
         self.ue_pfx = 64
         self.pcscf = None
@@ -927,6 +929,25 @@ class VolteDaemon:
                 self.smsc = ("+" if (sc_ton & 0x70) == 0x10 else "") + sc_digits
                 LOG.info("USIM SMSC=%s", self.smsc)
 
+    def _ensure_data_profile(self):
+        # Ensure 3GPP profile 1 is apn=ctnet, pdp=IPV4, auth=NONE (never ctwap!)
+        p_check = self.qmi.req(0x01, self.wds_data_cid, 0x002B, struct.pack("<BHBB", 0x01, 2, 0, 1))
+        if p_check.get(0x02, b"\x01\x00")[:2] != b"\x00\x00":
+            subprocess.run(
+                'qmicli -p -d /dev/wwan0qmi0 --wds-create-profile="3gpp,name=ctnet,apn=ctnet,pdp-type=IPV4,auth=NONE"',
+                shell=True, check=False,
+            )
+        tlvs = (
+            struct.pack("<BHBB", 0x01, 2, 0, 1)
+            + struct.pack("<BH", 0x14, 5) + b"ctnet"
+            + struct.pack("<BHB", 0x11, 1, 0)   # IPV4
+            + struct.pack("<BHB", 0x1D, 1, 0)   # auth NONE
+            + struct.pack("<BH", 0x1B, 0)       # empty username
+            + struct.pack("<BH", 0x1C, 0)       # empty password
+            + struct.pack("<BHB", 0x2F, 1, 0)   # APN enabled
+        )
+        self.qmi.req(0x01, self.wds_data_cid, 0x0028, tlvs)
+
     def _ensure_ims_profile(self):
         # Ensure 3GPP profile 2 is apn=ims, pdp=IPV4V6, PCO=1, DHCP=1, IMCN=1, enabled
         p_check = self.qmi.req(0x01, self.wds_ims_cid, 0x002B, struct.pack("<BHBB", 0x01, 2, 0, 2))
@@ -961,6 +982,7 @@ class VolteDaemon:
         if not self._ensure_lte_registered():
             raise RuntimeError("LTE did not register in time")
         self._read_usim_info()
+        self._ensure_data_profile()
         self._ensure_ims_profile()
 
         # Enable QMAP v1 on PCIe EP (3, 4), then immediately release single-instance WDA CID
@@ -1008,7 +1030,9 @@ class VolteDaemon:
                 self.ctnet_ip4 = socket.inet_ntop(socket.AF_INET, cs1[0x1E][::-1])
                 mask_int = struct.unpack("<I", cs1[0x21])[0] if 0x21 in cs1 and len(cs1[0x21]) == 4 else 0xFFFFFFF8
                 pfx4 = bin(mask_int).count("1")
+                self.ctnet_pfx4 = pfx4
                 gw4 = socket.inet_ntop(socket.AF_INET, cs1[0x20][::-1]) if 0x20 in cs1 and len(cs1[0x20]) == 4 else None
+                self.ctnet_gw4 = gw4 or ""
                 subprocess.run(f"ip addr replace {self.ctnet_ip4}/{pfx4} dev {RMNET_DATA} && ip link set {RMNET_DATA} up", shell=True, check=True)
                 if gw4:
                     subprocess.run(f"ip route replace default via {gw4} dev {RMNET_DATA} metric 800", shell=True, check=False)

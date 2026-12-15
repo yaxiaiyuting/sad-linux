@@ -23,6 +23,7 @@ LOG = logging.getLogger("g9209-mm1")
 ROOT_PATH = "/org/freedesktop/ModemManager1"
 MODEM_PATH = "/org/freedesktop/ModemManager1/Modem/0"
 SIM_PATH = "/org/freedesktop/ModemManager1/SIM/0"
+BEARER_PATH = "/org/freedesktop/ModemManager1/Bearer/0"
 
 # MM1 enums verified against Debian 13 libmm-glib.so.0
 MM_MODEM_LOCK_NONE = 1
@@ -259,6 +260,21 @@ SMS_XML = """<node>
   </interface>
 </node>"""
 
+BEARER_XML = """<node>
+  <interface name="org.freedesktop.ModemManager1.Bearer">
+    <method name="Connect"/>
+    <method name="Disconnect"/>
+    <property type="s" name="Interface" access="read"/>
+    <property type="b" name="Connected" access="read"/>
+    <property type="b" name="Suspended" access="read"/>
+    <property type="u" name="IpTimeout" access="read"/>
+    <property type="a{sv}" name="Ip4Config" access="read"/>
+    <property type="a{sv}" name="Ip6Config" access="read"/>
+    <property type="a{sv}" name="Stats" access="read"/>
+    <property type="b" name="Multiplexed" access="read"/>
+  </interface>
+</node>"""
+
 
 def _iso_now():
     return time.strftime("%Y-%m-%dT%H:%M:%S+08:00")
@@ -306,6 +322,7 @@ class MM1Bridge:
         self.modem_node = Gio.DBusNodeInfo.new_for_xml(MODEM_XML)
         self.call_node = Gio.DBusNodeInfo.new_for_xml(CALL_XML)
         self.sms_node = Gio.DBusNodeInfo.new_for_xml(SMS_XML)
+        self.bearer_node = Gio.DBusNodeInfo.new_for_xml(BEARER_XML)
 
         self.calls = {}      # path -> dict
         self.call_seq = 0
@@ -437,7 +454,7 @@ class MM1Bridge:
             "Sim": GLib.Variant("o", SIM_PATH),
             "SimSlots": GLib.Variant("ao", []),
             "PrimarySimSlot": GLib.Variant("u", 0),
-            "Bearers": GLib.Variant("ao", []),
+            "Bearers": GLib.Variant("ao", [BEARER_PATH]),
             "SupportedCapabilities": GLib.Variant("au", [12, 10, 8, 14]),
             "CurrentCapabilities": GLib.Variant("u", 14),
             "MaxBearers": GLib.Variant("u", 2),
@@ -556,6 +573,48 @@ class MM1Bridge:
                 MODEM_PATH, iface,
                 self._on_modem_method, self._on_modem_get_prop, None,
             )
+        for iface in self.bearer_node.interfaces:
+            self.bus.register_object(
+                BEARER_PATH, iface,
+                self._on_bearer_method, self._on_bearer_get_prop, None,
+            )
+
+    # ------------------------------------------------------------------
+    # Bearer (data connection) — NM's modem-broadband plugin needs this:
+    # Simple.Connect must return a real Bearer object with an Interface
+    # (netdev name) and Ip4Config, else NM logs "missing data port".
+    # ------------------------------------------------------------------
+    def _bearer_props(self):
+        d = self.d
+        ip4 = getattr(d, "ctnet_ip4", None)
+        props = {
+            "Interface": GLib.Variant("s", "rmnet_data0"),
+            "Connected": GLib.Variant("b", bool(ip4)),
+            "Suspended": GLib.Variant("b", False),
+            "IpTimeout": GLib.Variant("u", 30),
+            "Multiplexed": GLib.Variant("b", False),
+            "Stats": GLib.Variant("a{sv}", {}),
+        }
+        if ip4:
+            ip4cfg = {
+                "method": GLib.Variant("u", 2),   # MM_BEARER_IP_METHOD_STATIC
+                "address": GLib.Variant("s", ip4),
+                "prefix": GLib.Variant("u", int(getattr(d, "ctnet_pfx4", 29) or 29)),
+            }
+            gw = getattr(d, "ctnet_gw4", "") or ""
+            if gw:
+                ip4cfg["gateway"] = GLib.Variant("s", gw)
+            props["Ip4Config"] = GLib.Variant("a{sv}", ip4cfg)
+        else:
+            props["Ip4Config"] = GLib.Variant("a{sv}", {"method": GLib.Variant("u", 0)})
+        props["Ip6Config"] = GLib.Variant("a{sv}", {"method": GLib.Variant("u", 0)})
+        return props
+
+    def _on_bearer_get_prop(self, conn, sender, path, iface, prop):
+        return self._bearer_props().get(prop)
+
+    def _on_bearer_method(self, conn, sender, path, iface, method, params, inv):
+        inv.return_value(None)
 
     # ------------------------------------------------------------------
     # Root / ObjectManager Handlers
@@ -606,9 +665,9 @@ class MM1Bridge:
     def _on_modem_method(self, conn, sender, path, iface, method, params, inv):
         if iface == "org.freedesktop.ModemManager1.Modem":
             if method == "ListBearers":
-                inv.return_value(GLib.Variant("(ao)", ([],)))
+                inv.return_value(GLib.Variant("(ao)", ([BEARER_PATH],)))
             elif method == "CreateBearer":
-                inv.return_value(GLib.Variant("(o)", ("/",)))
+                inv.return_value(GLib.Variant("(o)", (BEARER_PATH,)))
             elif method == "GetCellInfo":
                 inv.return_value(GLib.Variant("(aa{sv})", ([],)))
             elif method == "Command":
@@ -619,7 +678,7 @@ class MM1Bridge:
 
         if iface == "org.freedesktop.ModemManager1.Modem.Simple":
             if method == "Connect":
-                inv.return_value(GLib.Variant("(o)", ("/",)))
+                inv.return_value(GLib.Variant("(o)", (BEARER_PATH,)))
             elif method == "GetStatus":
                 st = {
                     "state": GLib.Variant("u", MM_MODEM_STATE_CONNECTED if self.d.ctnet_ip4 else MM_MODEM_STATE_REGISTERED),
