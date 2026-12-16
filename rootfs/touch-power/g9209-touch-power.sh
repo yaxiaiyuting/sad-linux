@@ -1,29 +1,15 @@
 #!/bin/bash
-# ★ 用法警告：本脚本会 unbind/bind stmfts。若图形会话（gdm3/gnome-shell）正在运行，
-#   重新绑定后 mutter 手里是失效的旧 fd、不会打开新设备 → 触摸看起来被“杀掉”。
-#   会话中需要执行时必须按这个顺序：systemctl stop gdm3 → 本脚本 → systemctl start gdm3
-# G9209 触摸屏 / 触摸键 / audio codec 供电
+# G9209 触摸屏 / 触摸键供电脚本（兼容 #24+ 内核接管模式与 #23 旧内核回退模式）
 #
-# ============================================================
-# 供电链路（从 TWRP vendor 3.10 内核读到的**已知正确状态**）
-# ============================================================
-# S2MPS15 @ i2c-gpio gpg3-0/1, addr 0x66, ID(reg0x00)=0x12
-#   reg0x41 = 0xe8   VCC_1.8V_CODEC_PMIC  (audio, 1.8V, enabled)
-#   reg0x42 = 0xee   tsp_io 1.85V         ← ★触摸屏 IO
-#   reg0x48 = 0x3c   vtouch_3.3v disabled ← 触摸键电源（要开就写 0xfc）
-#   reg0x4d = 0x3c   VDD_1.2V_CODEC       ← audio codec 1.2V
+# #24+ 内核（P1-10 已落地）：
+#   - S2MPS15 LDO15 (tsp_io 1.85V, reg 0x42) 与 S2MPB02 LDO17 (tsp_avdd 3.3V, reg 0x2e)
+#     已由内核 regulator + stmfts 驱动原生接管（含冷启动 2s 供电复位与 sysfs repower 热恢复）。
+#   - 严禁再在用户态用 i2cset 强关 LDO15 或 unbind/bind stmfts，否则会与内核驱动竞态并破坏 mutter 的 fd。
+#   - 本脚本在 #24+ 下仅负责：
+#       1) 确保电容键电源 S2MPS15 LDO21 (vtouch_3.3v, reg 0x48=0xfc) 开启及 mbr-touchkey 绑定；
+#       2) 检查 stmfts 状态，仅在异常时通过内核 sysfs repower 无解绑热恢复。
 #
-# S2MPB02 @ i2c-gpio gpg3-2/3, addr 0x59
-#   reg0x2e = 0xec   tsp_avdd 3.3V        ← ★触摸屏 AVDD
-#
-# 编码（s2mps15.h）：
-#   VSEL=bit[5:0]，0.7V..2.275V，25mV/step：VSEL=(V-700000)/25000
-#   EN  =bit[7:6]，0b11=开
-#   1.85V -> 46=0x2e -> 0xee
-#   1.20V -> 20=0x14 -> 0xd4
-#   1.80V -> 44=0x2c -> 0xec
-#   LDO21 宽压档 3.3V -> 0xfc（实测有效）
-# ============================================================
+# #23 及更早内核（无 stmfts/repower sysfs）：保留原全量 i2cset + unbind/bind 逻辑。
 
 set -u
 TAG="g9209-touch-power"
@@ -35,7 +21,6 @@ for i in $(seq 1 20); do
 done
 command -v i2cset >/dev/null 2>&1 || { log "i2cset 不存在"; exit 1; }
 
-# --- 找总线：读 reg0x00，S2MPS15 的 ID 是 0x12 ---
 find_s2mps15() {
     for bus in /dev/i2c-*; do
         n=${bus#/dev/i2c-}
@@ -44,16 +29,70 @@ find_s2mps15() {
     done
     return 1
 }
+
 find_s2mpb02() {
     for bus in /dev/i2c-*; do
         n=${bus#/dev/i2c-}
-        # S2MPB02 的 ID(0x00) 读出来是 0x00，且 LDO17 寄存器可读
         v=$(i2cget -y -f "$n" 0x59 0x2e 2>/dev/null) || continue
         [ -n "$v" ] && { echo "$n"; return 0; }
     done
     return 1
 }
 
+find_stmfts_node() {
+    local node
+    for node in /sys/bus/i2c/devices/*-0049; do
+        [ -r "$node/of_node/compatible" ] || continue
+        if tr '\0' '\n' < "$node/of_node/compatible" | grep -Fxq 'st,stmfts'; then
+            echo "$node"
+            return 0
+        fi
+    done
+    return 1
+}
+
+STMFTS_NODE=$(find_stmfts_node || true)
+
+# ============================================================
+# 路径 A：#24+ 内核原生接管模式（存在 stmfts repower sysfs）
+# ============================================================
+if [ -n "$STMFTS_NODE" ] && [ -w "$STMFTS_NODE/repower" ]; then
+    log "检测到内核原生触摸供电/复位支持 ($STMFTS_NODE/repower)，跳过 LDO15/17 手动操作与 unbind"
+
+    # 仅确保电容返回/多任务键供电 LDO21 (vtouch_3.3v, reg 0x48 = 0xfc) 开启
+    BUS15=$(find_s2mps15 || true)
+    if [ -n "$BUS15" ]; then
+        cur48=$(i2cget -y -f "$BUS15" 0x66 0x48 2>/dev/null || echo "")
+        if [ "$cur48" != "0xfc" ]; then
+            i2cset -y -f "$BUS15" 0x66 0x48 0xfc && log "  LDO21(vtouch)=0xfc (3.3V on)"
+        else
+            log "  LDO21(vtouch) 已开启 (0xfc)"
+        fi
+    fi
+
+    # 若电容键未绑定，尝试绑定（不解绑已在线的设备）
+    if [ -d /sys/bus/i2c/devices/0-0020 ] && [ ! -e /sys/bus/i2c/devices/0-0020/driver ]; then
+        echo "0-0020" > /sys/bus/i2c/drivers/mbr-touchkey/bind 2>/dev/null && \
+            log "  已绑定 0-0020 (mbr-touchkey)" || true
+    fi
+
+    # 检查 stmfts 是否健康；仅在 I2C 读取异常时触发内核无解绑热恢复
+    if st=$(cat "$STMFTS_NODE/status" 2>/dev/null) && [ -n "$st" ]; then
+        log "✓ 内核托管 stmfts 健康 (status=$st, chip_id=$(cat "$STMFTS_NODE/chip_id" 2>/dev/null || echo ?))"
+    else
+        log "警告: stmfts 状态读取失败，调用内核无解绑 repower 恢复..."
+        if echo 1 > "$STMFTS_NODE/repower" 2>/dev/null; then
+            log "✓ 内核 repower 恢复成功 (status=$(cat "$STMFTS_NODE/status" 2>/dev/null || echo ?))"
+        else
+            log "✗ 内核 repower 恢复失败"
+        fi
+    fi
+    exit 0
+fi
+
+# ============================================================
+# 路径 B：#23 及更早内核回退模式（保留原全量逻辑）
+# ============================================================
 BUS15=""
 for attempt in $(seq 1 30); do
     BUS15=$(find_s2mps15) && break
@@ -62,13 +101,9 @@ done
 
 if [ -n "$BUS15" ]; then
     log "S2MPS15 在 i2c-$BUS15 (ID=0x$(i2cget -y -f "$BUS15" 0x66 0x00 2>/dev/null | sed 's/0x//'))"
-    # tsp_io = LDO15 = 1.85V + enable
     i2cset -y -f "$BUS15" 0x66 0x42 0xee && log "  LDO15(tsp_io)=0xee (1.85V on)"
-    # vtouch_3.3v = LDO21 = 3.3V + enable（触摸键 BACK/RECENT）
     i2cset -y -f "$BUS15" 0x66 0x48 0xfc && log "  LDO21(vtouch)=0xfc (3.3V on)"
-    # VDD_1.2V_CODEC = LDO26 = 1.2V + enable（音频）
     i2cset -y -f "$BUS15" 0x66 0x4d 0xd4 && log "  LDO26(codec 1.2V)=0xd4"
-    # VCC_1.8V_CODEC_PMIC = LDO? = 0xe8（TWRP 里就是开的，保持）
     i2cset -y -f "$BUS15" 0x66 0x41 0xe8 && log "  reg0x41(codec 1.8V)=0xe8"
 else
     log "警告：找不到 S2MPS15（0x66 ID=0x12）"
@@ -86,20 +121,15 @@ else
     log "警告：找不到 S2MPB02（0x59）"
 fi
 
-# --- 触摸屏硬件复位（关键！）---
-# stmfts 驱动的 SYSTEM_RESET 命令在冷启动后会超时（-110），
-# 必须用 LDO15 断电再上电做一次真正的硬件复位，芯片才会正常响应。
-# 实测：不做这一步，probe 一直 -110；做完立刻 input 设备出现。
 if [ -n "$BUS15" ]; then
     log "触摸屏硬件复位（LDO15 断电/上电）..."
-    i2cset -y -f "$BUS15" 0x66 0x42 0x3c || true   # LDO15 关
+    i2cset -y -f "$BUS15" 0x66 0x42 0x3c || true
     sleep 2
-    i2cset -y -f "$BUS15" 0x66 0x42 0xee || true   # LDO15 开
+    i2cset -y -f "$BUS15" 0x66 0x42 0xee || true
     sleep 2
     log "  LDO15 回读 = $(i2cget -y -f "$BUS15" 0x66 0x42 2>/dev/null)"
 fi
 
-# --- 触发触摸屏 / 触摸键重新 probe ---
 sleep 0.3
 for node in /sys/bus/i2c/devices/*-0049; do
     [ -r "$node/of_node/compatible" ] || continue
@@ -117,7 +147,6 @@ for dev in 0-0020; do
     fi
 done
 
-# --- 结果检查 ---
 sleep 0.5
 INPUTS=$(cat /sys/class/input/input*/name 2>/dev/null | tr '\n' ' ')
 log "输入设备: $INPUTS"

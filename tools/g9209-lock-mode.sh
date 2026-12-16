@@ -1,14 +1,15 @@
 #!/bin/bash
-# G9209 / SM-G9209 锁屏与登录方式切换工具 (P1-11)
+# G9209 / SM-G9209 锁屏与登录方式切换工具 v2 (Denial Mobile + greetd 原生适配)
 #
 # 支持三种模式：
 #   direct (别名: autologin)
-#       root 开机免密自动登录 + 电源键/Home 键唤醒跳过锁屏直接进桌面（powerkeyd 瞬时亮灭）
+#       root 开机免密直进 Denial Mobile 桌面 + 灭屏/唤醒跳过锁屏
 #   lock   (别名: unlock, screenlock)
-#       root 开机自动登录（保证后台应用/QQ开机即拉起）+ 电源键锁屏，
-#       唤醒显示锁屏解锁页，支持 VFS7xxx 指纹 (pam_fprintd) 或密码解锁
+#       root 开机自动进桌面（保证后台服务拉起）+ 电源键/超时灭屏立即进入 Denial 原生锁屏，
+#       支持 VFS7xxx 指纹 (pam_fprintd) 或密码解锁
 #   auth   (别名: login, full-auth)
-#       开机进入 GDM 登录界面 + 电源键锁屏，均需指纹 (pam_fprintd) 或密码认证
+#       开机经 greetd 启动 `denial-session --start-locked` 直进 Denial 原生锁屏 + 灭屏锁屏，
+#       全程使用 Denial 移动端锁屏界面（告别 Debian GDM 登录页），支持指纹或密码认证
 #
 # 用法：
 #   g9209-lock-mode status
@@ -18,55 +19,12 @@
 
 set -euo pipefail
 
-GDM_CONF=/etc/gdm3/daemon.conf
-GREETER_CONF=/etc/gdm3/greeter.dconf-defaults
-PAM_FP=/etc/pam.d/gdm-fingerprint
-PAM_PW=/etc/pam.d/gdm-password
-PAM_AUTO=/etc/pam.d/gdm-autologin
-DCONF_DIR=/etc/dconf/db/local.d
-DCONF_FILE="$DCONF_DIR/05-g9209-lock-mode"
+GREETD_CONF=/etc/greetd/config.toml
+DENIAL_SETTINGS=/root/.config/denial/settings.json
 STATE_DIR=/etc/g9209
 MODE_FILE="$STATE_DIR/lock-mode"
-ROOT_MON=/root/.config/monitors.xml
-GDM_MON=/var/lib/gdm3/.config/monitors.xml
-
-export XDG_RUNTIME_DIR=/run/user/0
-export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/0/bus
-
-has_session_bus() {
-    [ -S /run/user/0/bus ]
-}
-
-get_gdm_autologin() {
-    if [ -r "$GDM_CONF" ] && grep -qiE '^[[:space:]]*AutomaticLoginEnable[[:space:]]*=[[:space:]]*true' "$GDM_CONF"; then
-        echo "true"
-    else
-        echo "false"
-    fi
-}
-
-get_lock_enabled() {
-    if has_session_bus; then
-        gsettings get org.gnome.desktop.screensaver lock-enabled 2>/dev/null || echo "unknown"
-    elif [ -r "$DCONF_FILE" ] && grep -q '^lock-enabled=' "$DCONF_FILE"; then
-        grep '^lock-enabled=' "$DCONF_FILE" | tail -n 1 | cut -d= -f2
-    else
-        echo "unknown"
-    fi
-}
-
-get_pam_root_allowed() {
-    local f=$1
-    [ -r "$f" ] || { echo "missing"; return; }
-    if grep -qE '^[[:space:]]*auth[[:space:]]+required[[:space:]]+pam_succeed_if\.so[[:space:]]+user[[:space:]]*!=[[:space:]]*root' "$f"; then
-        echo "blocked"
-    else
-        echo "allowed"
-    fi
-}
 
 get_root_passwd_status() {
-    # passwd -S root 第 2 列：P=有密码, NP=空密码, L=锁定
     passwd -S root 2>/dev/null | awk '{print $2}' || echo "?"
 }
 
@@ -76,133 +34,99 @@ get_root_fingerprints() {
     fi
 }
 
-allow_root_in_pam() {
-    local f=$1
-    [ -f "$f" ] || return 0
-    cp -n "$f" "${f}.orig" 2>/dev/null || true
-    sed -i 's|^\([[:space:]]*auth[[:space:]]\+required[[:space:]]\+pam_succeed_if\.so[[:space:]]\+user[[:space:]]*!=[[:space:]]*root.*\)|# \1|' "$f"
-}
-
-sync_gdm_monitors() {
-    if [ -f "$ROOT_MON" ]; then
-        mkdir -p "$(dirname "$GDM_MON")"
-        if ! cmp -s "$ROOT_MON" "$GDM_MON" 2>/dev/null; then
-            cp "$ROOT_MON" "$GDM_MON"
-            chown Debian-gdm:Debian-gdm "$GDM_MON" 2>/dev/null || true
-            chmod 644 "$GDM_MON"
-            echo "已同步 monitors.xml（含 DPI-1 2x 缩放）到 GDM"
-        fi
+get_greetd_start_locked() {
+    if [ -r "$GREETD_CONF" ] && grep -q -- '--start-locked' "$GREETD_CONF"; then
+        echo "true"
+    else
+        echo "false"
     fi
 }
 
-ensure_input_uaccess() {
-    local rule=/etc/udev/rules.d/99-g9209-input-uaccess.rules
-    if [ ! -f "$rule" ]; then
-        cat > "$rule" << 'RULE'
-SUBSYSTEM=="input", TAG+="uaccess"
-RULE
-        udevadm control --reload-rules 2>/dev/null || true
-        udevadm trigger --subsystem-match=input --action=change 2>/dev/null || true
+get_denial_lock_enabled() {
+    if [ -r "$DENIAL_SETTINGS" ]; then
+        python3 - "$DENIAL_SETTINGS" <<'PY' 2>/dev/null || echo "true"
+import json, sys
+d = json.load(open(sys.argv[1]))
+print("true" if d.get("power", {}).get("idleLockEnabled", True) else "false")
+PY
+    else
+        echo "unknown"
     fi
-    usermod -aG input,video,render Debian-gdm 2>/dev/null || true
 }
 
-write_gdm_daemon_conf() {
-    local auto_enable=$1
-    cp -n "$GDM_CONF" "${GDM_CONF}.orig" 2>/dev/null || true
-    cat > "$GDM_CONF" << CONF
-[daemon]
-AutomaticLoginEnable = ${auto_enable}
-AutomaticLogin = root
-WaylandEnable = true
+write_greetd_conf() {
+    local locked=$1
+    local extra=""
+    [ "$locked" = "true" ] && extra=" --start-locked"
+    mkdir -p "$(dirname "$GREETD_CONF")"
+    cat > "$GREETD_CONF" <<CONF
+# G9209 (SM-G9209) — greetd direct Denial Mobile launcher (managed by g9209-lock-mode)
+[terminal]
+vt = 7
+
+[initial_session]
+command = "/usr/bin/env XDG_SESSION_TYPE=wayland XDG_SESSION_DESKTOP=denial XDG_CURRENT_DESKTOP=Denial /usr/bin/denial-session${extra}"
+user = "root"
+
+[default_session]
+command = "/usr/bin/env XDG_SESSION_TYPE=wayland XDG_SESSION_DESKTOP=denial XDG_CURRENT_DESKTOP=Denial /usr/bin/denial-session${extra}"
+user = "root"
 CONF
 }
 
-configure_gdm_greeter() {
-    local disable_list=$1
-    [ -f "$GREETER_CONF" ] || return 0
-    cp -n "$GREETER_CONF" "${GREETER_CONF}.orig" 2>/dev/null || true
-    cat > "$GREETER_CONF" << CONF
-# Managed by g9209-lock-mode
-[org/gnome/login-screen]
-logo='/usr/share/images/vendor-logos/logo-text-version-64.png'
-disable-user-list=${disable_list}
-enable-fingerprint-authentication=true
-enable-smartcard-authentication=false
-
-[org/gnome/settings-daemon/plugins/power]
-sleep-inactive-ac-type='nothing'
-sleep-inactive-battery-type='nothing'
-sleep-inactive-ac-timeout=0
-sleep-inactive-battery-timeout=0
-CONF
-    dconf update 2>/dev/null || true
-}
-
-write_dconf_and_gsettings() {
-    local lock_en=$1 idle_act=$2 idle_sec=$3
-    mkdir -p "$DCONF_DIR"
-    cat > "$DCONF_FILE" << DC
-# Managed by g9209-lock-mode (overrides 00-g9209-power & 01-g9209-desktop)
-[org/gnome/desktop/screensaver]
-lock-enabled=${lock_en}
-lock-delay=uint32 0
-idle-activation-enabled=${idle_act}
-
-[org/gnome/desktop/session]
-idle-delay=uint32 ${idle_sec}
-
-[org/gnome/desktop/lockdown]
-disable-lock-screen=false
-DC
-    dconf update 2>/dev/null || true
-
-    if has_session_bus; then
-        gsettings set org.gnome.desktop.screensaver lock-enabled "$lock_en" || true
-        gsettings set org.gnome.desktop.screensaver lock-delay 0 || true
-        gsettings set org.gnome.desktop.screensaver idle-activation-enabled "$idle_act" || true
-        gsettings set org.gnome.desktop.lockdown disable-lock-screen false || true
-        gsettings set org.gnome.desktop.session idle-delay "$idle_sec" || true
-    fi
+update_denial_lock_settings() {
+    local lock_en=$1 idle_sec=$2
+    [ -f "$DENIAL_SETTINGS" ] || return 0
+    python3 - "$DENIAL_SETTINGS" "$lock_en" "$idle_sec" <<'PY'
+import json, os, sys
+p, lock_en, idle_sec = sys.argv[1], sys.argv[2] == "true", int(sys.argv[3])
+with open(p, "r") as f:
+    d = json.load(f)
+d.setdefault("version", 30)
+pw = d.setdefault("power", {})
+pw["idleLockEnabled"] = lock_en
+pw["idleSuspendEnabled"] = False
+pw["screenOffLockDelaySeconds"] = 0
+if idle_sec >= 30:
+    pw["idleDpmsTimeoutSeconds"] = idle_sec
+d["revision"] = int(d.get("revision", 1)) + 1
+tmp = p + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(d, f, indent=2, sort_keys=True)
+    f.write("\n")
+os.chmod(tmp, 0o600)
+os.replace(tmp, p)
+PY
 }
 
 show_status() {
-    local auto lock fp_pam pw_pam pws fps mon_dpi saved eff
-    auto=$(get_gdm_autologin)
-    lock=$(get_lock_enabled)
-    fp_pam=$(get_pam_root_allowed "$PAM_FP")
-    pw_pam=$(get_pam_root_allowed "$PAM_PW")
+    local slock dlock pws fps saved eff
+    slock=$(get_greetd_start_locked)
+    dlock=$(get_denial_lock_enabled)
     pws=$(get_root_passwd_status)
     fps=$(get_root_fingerprints)
-    mon_dpi="no"
-    grep -q '<connector>DPI-1</connector>' "$GDM_MON" 2>/dev/null && mon_dpi="yes"
     saved="(未记录)"
     [ -r "$MODE_FILE" ] && saved=$(cat "$MODE_FILE")
 
-    if [ "$auto" = "false" ] && [ "$lock" = "true" ]; then
-        eff="auth (开机登录页 + 锁屏指纹/密码认证)"
-    elif [ "$auto" = "true" ] && [ "$lock" = "true" ]; then
-        eff="lock (开机自动进桌面 + 锁屏指纹/密码解锁)"
-    elif [ "$auto" = "true" ] && [ "$lock" = "false" ]; then
-        eff="direct (root 免密自动登录 + 电源键跳过锁屏直进桌面)"
+    if [ "$slock" = "true" ] && [ "$dlock" = "true" ]; then
+        eff="auth (开机直进 Denial 原生指纹/密码锁屏 + 灭屏锁屏)"
+    elif [ "$slock" = "false" ] && [ "$dlock" = "true" ]; then
+        eff="lock (开机直进桌面 + 电源键/息屏进入 Denial 原生指纹/密码锁屏)"
+    elif [ "$slock" = "false" ] && [ "$dlock" = "false" ]; then
+        eff="direct (root 免密开机直进桌面 + 灭屏/唤醒跳过锁屏)"
     else
-        eff="custom (autologin=$auto, lock-enabled=$lock)"
+        eff="custom (start_locked=$slock, idleLockEnabled=$dlock)"
     fi
 
-    echo "=== G9209 锁屏与登录模式状态 ==="
+    echo "=== G9209 锁屏与登录模式状态 (Denial Mobile + greetd) ==="
     echo "当前生效模式 : $eff"
     echo "已保存配置   : $saved"
-    echo "开机自动登录 : AutomaticLoginEnable=$auto (user=root)"
-    echo "电源键锁屏   : org.gnome.desktop.screensaver lock-enabled=$lock"
-    echo "PAM root允许 : gdm-password=$pw_pam  gdm-fingerprint=$fp_pam"
+    echo "开机启动锁屏 : greetd --start-locked=$slock"
+    echo "灭屏自动锁屏 : Denial power.idleLockEnabled=$dlock"
     echo "root 密码    : $pws  (P=已设密码, NP=空密码免密, L=锁定)"
     echo "已录指纹     : ${fps:-无}"
-    echo "GDM DPI-1缩放: $mon_dpi"
-    if [ "$fp_pam" = "blocked" ]; then
-        echo "提示: /etc/pam.d/gdm-fingerprint 当前仍禁止 root，切换到 lock/auth 模式会自动修复。"
-    fi
     if [ "$pws" = "NP" ]; then
-        echo "提示: root 当前为空密码（NP）。如需真正阻止无密码解锁，请执行 'passwd root' 设置密码。"
+        echo "提示: root 当前为空密码（NP），锁屏支持指纹解锁；如需密码保护可执行 'passwd root'。"
     fi
 }
 
@@ -226,59 +150,31 @@ case "$cmd" in
         show_status
         ;;
     direct|autologin|nodialog)
-        write_gdm_daemon_conf "true"
-        allow_root_in_pam "$PAM_AUTO"
-        write_dconf_and_gsettings "false" "false" "0"
+        write_greetd_conf "false"
+        update_denial_lock_settings "false" "$IDLE_DELAY"
         echo "direct" > "$MODE_FILE"
-        echo "已切换到 direct 模式：root 免密开机直进桌面，电源键瞬时灭屏/唤醒不弹锁屏。"
+        echo "已切换到 direct 模式：开机免密直进桌面，电源键瞬时灭屏/唤醒不弹锁屏。"
         show_status
         ;;
     lock|unlock|screenlock)
-        allow_root_in_pam "$PAM_PW"
-        allow_root_in_pam "$PAM_FP"
-        allow_root_in_pam "$PAM_AUTO"
-        ensure_input_uaccess
-        sync_gdm_monitors
-        write_gdm_daemon_conf "true"
-        idle_act="false"
-        [ "$IDLE_DELAY" -gt 0 ] && idle_act="true"
-        write_dconf_and_gsettings "true" "$idle_act" "$IDLE_DELAY"
+        write_greetd_conf "false"
+        update_denial_lock_settings "true" "$IDLE_DELAY"
         echo "lock" > "$MODE_FILE"
-        echo "已切换到 lock 模式：开机自动进桌面，按电源键锁屏，唤醒支持指纹/密码解锁。"
-        if [ "$(get_root_passwd_status)" = "NP" ]; then
-            echo "注意: 当前 root 仍为空密码（NP），锁屏界面的指纹可用，但直接按回车也可免密解锁；"
-            echo "      若需要密码保护，请运行: passwd root"
-        fi
+        echo "已切换到 lock 模式：开机自动进桌面，电源键/息屏立即锁定至 Denial 原生锁屏（指纹/密码解锁）。"
         show_status
         ;;
     auth|login|full-auth)
         pws=$(get_root_passwd_status)
         fps=$(get_root_fingerprints)
         if [ "$pws" != "P" ] && [ -z "$fps" ] && [ "$FORCE" -ne 1 ]; then
-            echo "安全拦截: root 既未设置密码（当前=$pws）也未录入指纹，禁用自动登录可能导致体验异常。" >&2
+            echo "安全拦截: root 既未设置密码（当前=$pws）也未录入指纹，启用开机锁屏可能导致无法解锁。" >&2
             echo "请先运行 'passwd root' 或 'fprintd-enroll root'，或追加 --force 强制切换。" >&2
             exit 1
         fi
-        allow_root_in_pam "$PAM_PW"
-        allow_root_in_pam "$PAM_FP"
-        ensure_input_uaccess
-        sync_gdm_monitors
-        write_gdm_daemon_conf "false"
-        # 若系统无 uid>=1000 普通用户，GDM 用户列表为空，需设 disable-user-list=true 直接显示用户名输入
-        non_root=$(awk -F: '$3>=1000 && $3<65534 {c++} END {print c+0}' /etc/passwd)
-        if [ "$non_root" -eq 0 ]; then
-            configure_gdm_greeter "true"
-        else
-            configure_gdm_greeter "false"
-        fi
-        idle_act="false"
-        [ "$IDLE_DELAY" -gt 0 ] && idle_act="true"
-        write_dconf_and_gsettings "true" "$idle_act" "$IDLE_DELAY"
+        write_greetd_conf "true"
+        update_denial_lock_settings "true" "$IDLE_DELAY"
         echo "auth" > "$MODE_FILE"
-        echo "已切换到 auth 模式：锁屏立即生效；开机 GDM 登录页将在下次重启（或重启 gdm）后生效。"
-        if [ "$non_root" -eq 0 ]; then
-            echo "提示: 本机仅有 root 用户，GDM 已设 disable-user-list=true，开机直接输入 root 即可用指纹/密码登录。"
-        fi
+        echo "已切换到 auth 模式：开机直进 Denial 原生锁屏（--start-locked），灭屏同样锁屏。"
         show_status
         ;;
     *)

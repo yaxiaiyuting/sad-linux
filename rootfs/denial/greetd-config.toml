@@ -1,0 +1,11 @@
+# G9209 (SM-G9209) — greetd direct Denial Mobile launcher (replaces GDM3)
+[terminal]
+vt = 7
+
+[initial_session]
+command = "/usr/bin/env XDG_SESSION_TYPE=wayland XDG_SESSION_DESKTOP=denial XDG_CURRENT_DESKTOP=Denial /usr/bin/denial-session"
+user = "root"
+
+[default_session]
+command = "/usr/bin/env XDG_SESSION_TYPE=wayland XDG_SESSION_DESKTOP=denial XDG_CURRENT_DESKTOP=Denial /usr/bin/denial-session"
+user = "root"

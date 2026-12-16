@@ -1,7 +1,7 @@
 [Unit]
 Description=G9209 CPU/GPU power policy v2.1 (cpuidle interlock + DPMS-off DVFS/hotplug)
-After=gdm.service
-Wants=gdm.service
+After=display-manager.service
+Wants=display-manager.service
 
 [Service]
 Type=simple

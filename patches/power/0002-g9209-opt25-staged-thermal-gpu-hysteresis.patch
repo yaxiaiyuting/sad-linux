@@ -1,0 +1,107 @@
+From c66ba05f3d1d66526475cf2ffde40de490c3a3c3 Mon Sep 17 00:00:00 2001
+From: AGY <agy@local>
+Date: Tue, 15 Dec 2026 15:47:53 +0000
+Subject: [PATCH] g9209: opt25 - eliminate GPU 266<->700MHz ping-pong and stage
+ thermal cooling
+
+---
+ .../boot/dts/exynos/exynos7420-zeroflte.dts   | 25 ++++++++++---------
+ drivers/gpu/drm/panfrost/panfrost_devfreq.c   | 16 ++++++------
+ 2 files changed, 22 insertions(+), 19 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/exynos/exynos7420-zeroflte.dts b/arch/arm64/boot/dts/exynos/exynos7420-zeroflte.dts
+index 168ab39..3986246 100644
+--- a/arch/arm64/boot/dts/exynos/exynos7420-zeroflte.dts
++++ b/arch/arm64/boot/dts/exynos/exynos7420-zeroflte.dts
+@@ -2135,40 +2135,41 @@ &atlas_thermal {
+ 	cooling-maps {
+ 		map0 {
+ 			trip = <&cpu_alert0>;
+-			cooling-device = <&cpu_atlas0 0 THERMAL_NO_LIMIT>,
+-					 <&cpu_apollo0 0 THERMAL_NO_LIMIT>;
++			cooling-device = <&cpu_atlas0 0 2>;
+ 		};
+ 		map1 {
+ 			trip = <&cpu_alert1>;
+-			cooling-device = <&cpu_atlas0 0 THERMAL_NO_LIMIT>,
+-					 <&cpu_apollo0 0 THERMAL_NO_LIMIT>;
++			cooling-device = <&cpu_atlas0 0 4>,
++					 <&cpu_apollo0 0 1>;
+ 		};
+ 		map2 {
+ 			trip = <&cpu_alert2>;
+-			cooling-device = <&cpu_atlas0 0 THERMAL_NO_LIMIT>,
+-					 <&cpu_apollo0 0 THERMAL_NO_LIMIT>,
+-					 <&gpu 0 THERMAL_NO_LIMIT>;
++			cooling-device = <&cpu_atlas0 0 5>,
++					 <&cpu_apollo0 0 2>;
+ 		};
+ 		map3 {
+ 			trip = <&cpu_alert3>;
+-			cooling-device = <&cpu_atlas0 0 THERMAL_NO_LIMIT>,
+-					 <&cpu_apollo0 0 THERMAL_NO_LIMIT>;
++			cooling-device = <&cpu_atlas0 0 5>,
++					 <&cpu_apollo0 0 2>,
++					 <&gpu 0 1>;
+ 		};
+ 		map4 {
+ 			trip = <&cpu_alert4>;
+ 			cooling-device = <&cpu_atlas0 0 THERMAL_NO_LIMIT>,
+ 					 <&cpu_apollo0 0 THERMAL_NO_LIMIT>,
+-					 <&gpu 0 THERMAL_NO_LIMIT>;
++					 <&gpu 0 2>;
+ 		};
+ 		map5 {
+ 			trip = <&cpu_alert5>;
+ 			cooling-device = <&cpu_atlas0 0 THERMAL_NO_LIMIT>,
+-					 <&cpu_apollo0 0 THERMAL_NO_LIMIT>;
++					 <&cpu_apollo0 0 THERMAL_NO_LIMIT>,
++					 <&gpu 0 THERMAL_NO_LIMIT>;
+ 		};
+ 		map6 {
+ 			trip = <&cpu_alert6>;
+ 			cooling-device = <&cpu_atlas0 0 THERMAL_NO_LIMIT>,
+-					 <&cpu_apollo0 0 THERMAL_NO_LIMIT>;
++					 <&cpu_apollo0 0 THERMAL_NO_LIMIT>,
++					 <&gpu 0 THERMAL_NO_LIMIT>;
+ 		};
+ 	};
+ };
+diff --git a/drivers/gpu/drm/panfrost/panfrost_devfreq.c b/drivers/gpu/drm/panfrost/panfrost_devfreq.c
+index e83c2bb..cc4ee98 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_devfreq.c
++++ b/drivers/gpu/drm/panfrost/panfrost_devfreq.c
+@@ -396,7 +396,7 @@ static int panfrost_devfreq_get_dev_status(struct device *dev,
+ 
+ static struct devfreq_dev_profile panfrost_devfreq_profile = {
+ 	.timer = DEVFREQ_TIMER_DELAYED,
+-	.polling_ms = 25, /* ~1.5 frames at 60 Hz for prompt ramp-up */
++	.polling_ms = 50, /* ~3 frames at 60 Hz; avoids 266<->700 MHz ping-pong */
+ 	.target = panfrost_devfreq_target,
+ 	.get_dev_status = panfrost_devfreq_get_dev_status,
+ };
+@@ -521,13 +521,15 @@ int panfrost_devfreq_init(struct panfrost_device *pfdev)
+ 
+ 	/*
+ 	 * Setup default thresholds for the simple_ondemand governor.
+-	 * On Exynos 7420 (1440x2560), 266->700 MHz shares 900 mV and GPU
+-	 * runtime-suspends aggressively after 50 ms idle. Lowering upthreshold
+-	 * to 20% lets sparse 60 Hz desktop compositing ramp cleanly instead of
+-	 * stalling at 266 MHz.
++	 * On Exynos 7420 (1440x2560), 266->700 MHz shares 900 mV, GPU
++	 * runtime-suspends after 50 ms idle, and every freq switch does a
++	 * G3D PLL -> 24 MHz OSC -> PLL safe ramp. Ramp up promptly at 25%
++	 * busy and keep a wide hysteresis down to 8% (25 - 17) over a 50 ms
++	 * window so 30-60 Hz animations stay smoothly at 700 MHz without
++	 * ping-ponging back to 266 MHz between frames.
+ 	 */
+-	pfdevfreq->gov_data.upthreshold = 20;
+-	pfdevfreq->gov_data.downdifferential = 5;
++	pfdevfreq->gov_data.upthreshold = 25;
++	pfdevfreq->gov_data.downdifferential = 17;
+ 
+ 	devfreq = devm_devfreq_add_device(dev, &panfrost_devfreq_profile,
+ 					  DEVFREQ_GOV_SIMPLE_ONDEMAND,
+-- 
+2.56.1
+

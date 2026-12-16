@@ -159,14 +159,28 @@ f_modem() {
 }
 
 f_de() {
-    local v session
-    # GNOME 版本
-    v=$(gnome-shell --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1)
+    local v session profile
     case "${XDG_SESSION_TYPE:-}" in
         wayland) session="Wayland" ;;
         x11)     session="X11" ;;
         *)       session="" ;;
     esac
+    # 优先检测 Denial Mobile / Desktop（即使系统保留了 gnome-shell 包）
+    if pgrep -x deniald >/dev/null 2>&1 || [[ "${XDG_CURRENT_DESKTOP:-}" == *Denial* ]]; then
+        v=$(dpkg-query -W -f='${Version}' denial 2>/dev/null)
+        v=${v%%-*}
+        profile=$(awk -F= '/^(export[[:space:]]+)?DENIAL_SHELL_PROFILE=/{gsub(/["'\''[:space:]]/, "", $2); print $2; exit}' /etc/denial/session.conf 2>/dev/null)
+        case "$profile" in
+            mobile)  profile="Mobile" ;;
+            desktop) profile="Desktop" ;;
+            *)       profile="" ;;
+        esac
+        [ -z "$session" ] && session="Wayland"
+        get "Denial${profile:+ $profile}${v:+ $v} ($session)"
+        return
+    fi
+    # GNOME 版本
+    v=$(gnome-shell --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1)
     [ -z "${v:-}" ] && v=$(cat /usr/share/gnome/gnome-version.xml 2>/dev/null | grep -oE '<version>[0-9.]+' | grep -oE '[0-9.]+' | head -1)
     if [ -n "${v:-}" ]; then
         get "GNOME ${v}${session:+ ($session)}"

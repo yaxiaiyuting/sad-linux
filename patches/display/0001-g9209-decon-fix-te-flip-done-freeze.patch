@@ -1,0 +1,88 @@
+--- a/drivers/gpu/drm/exynos/exynos7_drm_decon.c
++++ b/drivers/gpu/drm/exynos/exynos7_drm_decon.c
+@@ -260,6 +260,7 @@
+ 	struct timer_list		te_fallback;	/* TE 不来时的兜底触发 */
+ 	spinlock_t			te_lock;
+ 	unsigned long			te_deadline;
++	u64				te_arm_ns;	/* arm HWTRIGMASK 时的单调时钟 */
+ };
+ 
+ /* DSH 2026-10-23: 前向声明 —— dsh_dsim_* 定义在文件后半部分，
+@@ -827,30 +828,23 @@
+ 		       readl(ctx->regs + VIDINTCON1), ctx->te_pending);
+ 
+ 	if (ctx->te_pending && !ctx->suspended) {
+-		u32 tval;
+-
+-		ctx->te_pending = false;
+-		timer_delete(&ctx->te_fallback);
+-		dsh_te_triggers++;
+-
+ 		/*
+-		 * DSH 2026-10-25: 重新屏蔽硬件触发。
+-		 *
+-		 * TRIGCON bit4 (HWTRIGMASK_DISPIF0) 的实际语义是 **UNMASK**
+-		 * （置 1 = 允许硬件在 TE 边沿触发）。而 TRIGCON bit6
+-		 * (HWTRIG_AUTO_MASK) 在 7420 上**不生效** —— 实测：
+-		 *   · flush 里 arm（bit4=1）之后，每个 TE 都会重传同一帧
+-		 *   · 空闲时 buffer 地址变化 0 次/秒，但 frame_done 仍 20~60 次/秒
+-		 *   · 手动清掉 bit4 后，重传立刻降到 0 次/秒
+-		 *
+-		 * 后果：DSIM 被同一帧的重传占满，真实更新要等上一次传输完成，
+-		 *       多出一整帧延迟 —— 表现为滑动时的"抽搐"。
+-		 *
+-		 * 所以触发过一次就立刻重新屏蔽，下次 flush 再 arm。
++		 * 防止过期 TE 边沿竞态导致的 flip_done / vblank 永久卡死：
++		 * 若物理 TE 上升沿发生在 decon_atomic_flush() 写 HWTRIGMASK 之前，
++		 * 刚释放 te_lock 时待决的 GPIO EINT 会立刻进入本 ISR，但 DECON 硬件
++		 * 并未启动传输。此处：
++		 *   1) arm 后 <500us 内的边沿视为过期 TE，保留 HWTRIGMASK 等下一帧 TE；
++		 *   2) 绝不在此处删 te_fallback，改由真正收到硬件 FRAME_DONE 中断
++		 *      (decon_irq_handler) 时再取消兜底定时器。
+ 		 */
+-		tval = readl(ctx->regs + TRIGCON);
+-		tval &= ~TRIGCON_HWTRIGMASK_DISPIF0;
+-		writel(tval, ctx->regs + TRIGCON);
++		if (ktime_get_mono_fast_ns() - ctx->te_arm_ns >= 500000ULL) {
++			u32 tval;
++
++			dsh_te_triggers++;
++			tval = readl(ctx->regs + TRIGCON);
++			tval &= ~TRIGCON_HWTRIGMASK_DISPIF0;
++			writel(tval, ctx->regs + TRIGCON);
++		}
+ 	}
+ 	spin_unlock_irqrestore(&ctx->te_lock, flags);
+ 
+@@ -949,6 +943,7 @@
+ 			/* Bit 4 is an UNMASK enable despite its MASK name. */
+ 			writel(val | TRIGCON_HWTRIGMASK_DISPIF0,
+ 			       ctx->regs + TRIGCON);
++			ctx->te_arm_ns = ktime_get_mono_fast_ns();
+ 		} else {
+ 			ctx->te_pending = false;
+ 			timer_delete(&ctx->te_fallback);
+@@ -1147,6 +1142,23 @@
+ 	writel(clear_bit, ctx->regs + VIDINTCON1);
+ 	dsh_frame_done++;
+ 
++	if (ctx->i80_if) {
++		unsigned long flags;
++
++		spin_lock_irqsave(&ctx->te_lock, flags);
++		if (ctx->te_pending) {
++			u32 tval = readl(ctx->regs + TRIGCON);
++
++			ctx->te_pending = false;
++			timer_delete(&ctx->te_fallback);
++			if (tval & TRIGCON_HWTRIGMASK_DISPIF0) {
++				tval &= ~TRIGCON_HWTRIGMASK_DISPIF0;
++				writel(tval, ctx->regs + TRIGCON);
++			}
++		}
++		spin_unlock_irqrestore(&ctx->te_lock, flags);
++	}
++
+ 	drm_dev = READ_ONCE(ctx->drm_dev);
+ 	if (!drm_dev || !drm_dev_has_vblank(drm_dev) || IS_ERR_OR_NULL(ctx->crtc))
+ 		goto out;

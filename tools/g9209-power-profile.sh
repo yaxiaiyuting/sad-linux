@@ -157,10 +157,10 @@ case "$cmd" in
     balanced)
         lmax=$(cat "$LITTLE_POL/cpuinfo_max_freq")
         bmax=$(cat "$BIG_POL/cpuinfo_max_freq")
-        poll=$(cat "$GPU/polling_interval" 2>/dev/null || echo 50)
-        # #24 内核将 polling_interval 调至 25ms + upthreshold=20，可直接用 266MHz 起步；
-        # #23 旧内核 upthreshold=45 容易卡在 266MHz，均衡档用 420MHz 起步保流畅。
-        if [ "$poll" -le 30 ]; then
+        lmin=$(cat "$LITTLE_POL/cpuinfo_min_freq" 2>/dev/null || echo 1000000)
+        # #24+ 内核已调优 Panfrost simple_ondemand 阈值（#24: 20/5@25ms；#25: 25/17@50ms 消乒乓），
+        # 并新增 A53 600MHz OPP，可直接用 266MHz 起步；#23 旧内核用 420MHz 起步保流畅。
+        if [ "$lmin" -le 600000 ]; then
             gmin=266000000
         else
             gmin=420000000

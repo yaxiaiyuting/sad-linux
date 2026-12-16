@@ -1,0 +1,13 @@
+[Unit]
+Description=SM-G9209 Fast Thermal Safety Guard (prevents 115C critical shutdown)
+After=sysinit.target local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/libexec/g9209-thermal-guard
+Restart=always
+RestartSec=2
+OOMScoreAdjust=-800
+
+[Install]
+WantedBy=multi-user.target

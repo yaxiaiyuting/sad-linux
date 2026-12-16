@@ -6,13 +6,30 @@ if [ -n "${WAYLAND_DISPLAY:-}" ]; then
     if [ "${GSK_RENDERER:-}" = gl ]; then
         unset GSK_RENDERER
     fi
-    # Only this launcher selects the formatter. Its default registry rank is zero.
+    # Denial 0.7.3 + GTK 4.18 zwp_linux_dmabuf_v1 v6 feedback workaround:
+    # clamp dmabuf global to v3 so Snapshot runs natively on Wayland without SIGSEGV.
+    if [ -r /usr/local/lib/libg9209-denial-dmabuf-fix.so ] &&
+       [ -S "${XDG_RUNTIME_DIR:-/run/user/0}/denial/portal.sock" ]; then
+        case ":${LD_PRELOAD:-}:" in
+            *:/usr/local/lib/libg9209-denial-dmabuf-fix.so:*) ;;
+            *) export LD_PRELOAD="/usr/local/lib/libg9209-denial-dmabuf-fix.so${LD_PRELOAD:+:$LD_PRELOAD}" ;;
+        esac
+    fi
+    # Only this launcher selects the formatter and fast RGBA encoder. Their default registry rank is zero.
     plugins=/opt/g9209-camera/lib/gstreamer-1.0
+    ranks=
     if [ -r "$plugins/libgstg9209jpeg.so" ] &&
        [ -r /usr/lib/aarch64-linux-gnu/gstreamer-1.0/libgstjpegformat.so ]; then
+        ranks="g9209jpeg:257"
+    fi
+    if [ -r "$plugins/libgstg9209jpegenc.so" ] &&
+       [ -r /usr/lib/aarch64-linux-gnu/gstreamer-1.0/libgstjpeg.so ]; then
+        ranks="${ranks:+$ranks,}g9209jpegenc:257"
+    fi
+    if [ -n "$ranks" ]; then
         previous=${GST_PLUGIN_PATH_1_0-${GST_PLUGIN_PATH:-}}
         export GST_PLUGIN_PATH_1_0="$plugins${previous:+:$previous}"
-        export GST_PLUGIN_FEATURE_RANK="${GST_PLUGIN_FEATURE_RANK:+$GST_PLUGIN_FEATURE_RANK,}g9209jpeg:257"
+        export GST_PLUGIN_FEATURE_RANK="${GST_PLUGIN_FEATURE_RANK:+$GST_PLUGIN_FEATURE_RANK,}$ranks"
     fi
     # With an empty registry Gst.init scans all plugins. Finish that scan
     # before GTK starts handling actions. Reuse the normal desktop cache.

@@ -194,7 +194,10 @@ def main():
     check(b"SM-G9209" in Path("/proc/device-tree/model").read_bytes(), "wrong phone")
     os.umask(0o077)
     os.environ["GST_PLUGIN_PATH_1_0"] = "/opt/g9209-camera/lib/gstreamer-1.0"
-    os.environ["GST_PLUGIN_FEATURE_RANK"] = "g9209jpeg:257"
+    ranks = "g9209jpeg:257"
+    if Path("/opt/g9209-camera/lib/gstreamer-1.0/libgstg9209jpegenc.so").is_file():
+        ranks += ",g9209jpegenc:257"
+    os.environ["GST_PLUGIN_FEATURE_RANK"] = os.environ.get("GST_PLUGIN_FEATURE_RANK", ranks)
     Gst.init(None)
     formatter = Gst.ElementFactory.find("g9209jpeg")
     check(formatter and formatter.get_rank() > Gst.ElementFactory.find("jifmux").get_rank(),

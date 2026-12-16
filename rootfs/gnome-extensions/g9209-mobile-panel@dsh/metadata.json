@@ -1,0 +1,9 @@
+{
+  "uuid": "g9209-mobile-panel@dsh",
+  "name": "G9209 Mobile Panel & Notification Adaptation",
+  "description": "Adapts GNOME 48 top bar, notification/calendar dropdown, and quick settings for 720x1280 portrait phone screens: fixes top-bar overlap with fixed left dock, stacks notification/calendar vertically without overflow, and enlarges touch targets.",
+  "shell-version": [
+    "48"
+  ],
+  "version": 1
+}

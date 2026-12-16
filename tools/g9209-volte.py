@@ -50,6 +50,7 @@ logging.basicConfig(
 
 CTRL_SOCK_PATH = "/run/g9209-volte.sock"
 SMS_LOG_PATH = "/var/log/g9209-sms.jsonl"
+DATA_STATE_FILE = "/var/lib/g9209/mobile-data-enabled"
 QMI_DEV = "/dev/wwan0qmi0"
 DATA_IFACE = "mhi_hwip0"
 RMNET_DATA = "rmnet_data0"
@@ -853,6 +854,7 @@ class VolteDaemon:
         self.esp_seq = 0
         self.esp_sock = None
         self.esp_lock = threading.Lock()
+        self.data_lock = threading.Lock()
 
         # Active voice call state
         self.call = None
@@ -1020,25 +1022,13 @@ class VolteDaemon:
         subprocess.run(f"ip link add link {DATA_IFACE} name {RMNET_DATA} type rmnet mux_id {MUX_DATA}", shell=True, check=True)
         subprocess.run(f"ip link add link {DATA_IFACE} name {RMNET_IMS} type rmnet mux_id {MUX_IMS}", shell=True, check=True)
 
-        # Start ctnet IPv4 (mux 1) — non-fatal if fails, VoLTE still works!
-        try:
-            self.qmi.req(0x01, self.wds_data_cid, 0x004D, struct.pack("<BHB", 0x01, 1, 4))
-            r1 = self.qmi.req(0x01, self.wds_data_cid, 0x0020, struct.pack("<BHB", 0x31, 1, 1))
-            if 0x01 in r1:
-                self.data_hdl = struct.unpack("<I", r1[0x01])[0]
-                cs1 = self.qmi.req(0x01, self.wds_data_cid, 0x002D, struct.pack("<BHI", 0x10, 4, 0x0003FFFF))
-                self.ctnet_ip4 = socket.inet_ntop(socket.AF_INET, cs1[0x1E][::-1])
-                mask_int = struct.unpack("<I", cs1[0x21])[0] if 0x21 in cs1 and len(cs1[0x21]) == 4 else 0xFFFFFFF8
-                pfx4 = bin(mask_int).count("1")
-                self.ctnet_pfx4 = pfx4
-                gw4 = socket.inet_ntop(socket.AF_INET, cs1[0x20][::-1]) if 0x20 in cs1 and len(cs1[0x20]) == 4 else None
-                self.ctnet_gw4 = gw4 or ""
-                subprocess.run(f"ip addr replace {self.ctnet_ip4}/{pfx4} dev {RMNET_DATA} && ip link set {RMNET_DATA} up", shell=True, check=True)
-                if gw4:
-                    subprocess.run(f"ip route replace default via {gw4} dev {RMNET_DATA} metric 800", shell=True, check=False)
-                LOG.info("4G Data PDN UP: %s (%s/%d gw=%s metric=800)", RMNET_DATA, self.ctnet_ip4, pfx4, gw4)
-        except Exception as e:
-            LOG.warning("ctnet data PDN setup skipped/failed: %s", e)
+        # Start ctnet IPv4 (mux 1) only if user has Mobile Data enabled — non-fatal if fails, VoLTE still works!
+        if self._read_data_enabled():
+            res = self.start_data_pdn(persist=False)
+            if not res.get("ok"):
+                LOG.warning("ctnet data PDN setup skipped/failed: %s", res.get("error"))
+        else:
+            LOG.info("4G Data PDN left OFF per user preference (%s=0); VoLTE IMS continues normally", DATA_STATE_FILE)
 
         # Start IMS IPv6 (mux 2)
         self.qmi.req(0x01, self.wds_ims_cid, 0x004D, struct.pack("<BHB", 0x01, 1, 6))
@@ -1064,6 +1054,109 @@ class VolteDaemon:
         for p in self.pcscf_list:
             subprocess.run(f"ip -6 route replace {p}/128 dev {RMNET_IMS} src {self.ue_ip6}", shell=True, check=True)
         LOG.info("IMS IPv6 PDN UP: %s UE=[%s]/%d P-CSCF=%s", RMNET_IMS, self.ue_ip6, self.ue_pfx, self.pcscf_list)
+
+    @staticmethod
+    def _read_data_enabled():
+        try:
+            with open(DATA_STATE_FILE, "r", encoding="utf-8") as f:
+                return f.read().strip() != "0"
+        except FileNotFoundError:
+            return True
+        except Exception:
+            return True
+
+    @staticmethod
+    def _write_data_enabled(enabled):
+        try:
+            os.makedirs(os.path.dirname(DATA_STATE_FILE), exist_ok=True)
+            tmp = DATA_STATE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write("1\n" if enabled else "0\n")
+            os.replace(tmp, DATA_STATE_FILE)
+        except Exception as e:
+            LOG.warning("Failed to persist mobile data state: %s", e)
+
+    def start_data_pdn(self, persist=True):
+        """Start 4G IPv4 data PDN on rmnet_data0 (mux 1) without touching VoLTE IMS (mux 2)."""
+        with self.data_lock:
+            if persist:
+                self._write_data_enabled(True)
+            if not self.wds_data_cid or not self.qmi.sock:
+                return {"ok": False, "enabled": True, "connected": False, "error": "WDS data CID not ready"}
+            if self.data_hdl and self.ctnet_ip4:
+                chk = subprocess.run(f"ip -4 addr show dev {RMNET_DATA}", shell=True, capture_output=True, text=True)
+                if chk.returncode == 0 and self.ctnet_ip4 in chk.stdout:
+                    return {
+                        "ok": True, "enabled": True, "connected": True,
+                        "ip4": self.ctnet_ip4, "gw4": self.ctnet_gw4, "iface": RMNET_DATA,
+                    }
+            try:
+                if not os.path.exists(f"/sys/class/net/{RMNET_DATA}"):
+                    subprocess.run(
+                        f"ip link add link {DATA_IFACE} name {RMNET_DATA} type rmnet mux_id {MUX_DATA}",
+                        shell=True, check=True,
+                    )
+                self.qmi.req(0x01, self.wds_data_cid, 0x004D, struct.pack("<BHB", 0x01, 1, 4))
+                r1 = self.qmi.req(0x01, self.wds_data_cid, 0x0020, struct.pack("<BHB", 0x31, 1, 1))
+                if 0x01 not in r1:
+                    return {"ok": False, "enabled": True, "connected": False, "error": f"WDS start_network failed: {r1}"}
+                self.data_hdl = struct.unpack("<I", r1[0x01])[0]
+                cs1 = self.qmi.req(0x01, self.wds_data_cid, 0x002D, struct.pack("<BHI", 0x10, 4, 0x0003FFFF))
+                self.ctnet_ip4 = socket.inet_ntop(socket.AF_INET, cs1[0x1E][::-1])
+                mask_int = struct.unpack("<I", cs1[0x21])[0] if 0x21 in cs1 and len(cs1[0x21]) == 4 else 0xFFFFFFF8
+                pfx4 = bin(mask_int).count("1")
+                self.ctnet_pfx4 = pfx4
+                gw4 = socket.inet_ntop(socket.AF_INET, cs1[0x20][::-1]) if 0x20 in cs1 and len(cs1[0x20]) == 4 else None
+                self.ctnet_gw4 = gw4 or ""
+                subprocess.run(
+                    f"ip -4 addr flush dev {RMNET_DATA} 2>/dev/null || true; "
+                    f"ip addr replace {self.ctnet_ip4}/{pfx4} dev {RMNET_DATA} && ip link set {RMNET_DATA} up",
+                    shell=True, check=True,
+                )
+                if gw4:
+                    # metric 650: below Wi-Fi (600) so Wi-Fi stays primary when connected,
+                    # above usb0 (700) so 4G takes over automatically when Wi-Fi disconnects.
+                    subprocess.run(f"ip route replace default via {gw4} dev {RMNET_DATA} metric 650", shell=True, check=False)
+                LOG.info("4G Data PDN UP: %s (%s/%d gw=%s metric=650)", RMNET_DATA, self.ctnet_ip4, pfx4, gw4)
+                if self.mm1:
+                    self.mm1.notify_data_changed()
+                return {
+                    "ok": True, "enabled": True, "connected": True,
+                    "ip4": self.ctnet_ip4, "gw4": self.ctnet_gw4, "iface": RMNET_DATA,
+                }
+            except Exception as e:
+                LOG.warning("start_data_pdn failed: %s", e)
+                return {"ok": False, "enabled": True, "connected": False, "error": str(e)}
+
+    def stop_data_pdn(self, persist=True):
+        """Stop 4G IPv4 data PDN on rmnet_data0 (mux 1) while keeping VoLTE IMS (mux 2) untouched."""
+        with self.data_lock:
+            if persist:
+                self._write_data_enabled(False)
+            err = None
+            try:
+                if self.data_hdl and self.wds_data_cid and self.qmi.sock:
+                    self.qmi.req(0x01, self.wds_data_cid, 0x0021, struct.pack("<BHI", 0x01, 4, self.data_hdl))
+            except Exception as e:
+                err = str(e)
+                LOG.warning("stop_data_pdn QMI stop warning: %s", e)
+            self.data_hdl = None
+            self.ctnet_ip4 = None
+            self.ctnet_pfx4 = 0
+            self.ctnet_gw4 = ""
+            subprocess.run(
+                f"ip route del default dev {RMNET_DATA} 2>/dev/null || true; "
+                f"ip -4 addr flush dev {RMNET_DATA} 2>/dev/null || true; "
+                f"ip link set {RMNET_DATA} down 2>/dev/null || true",
+                shell=True, check=False,
+            )
+            LOG.info("4G Data PDN DOWN: %s stopped (VoLTE IMS %s kept active)", RMNET_DATA, RMNET_IMS)
+            if self.mm1:
+                self.mm1.notify_data_changed()
+            res = {"ok": True, "enabled": False, "connected": False, "ip4": None, "gw4": "", "iface": RMNET_DATA}
+            if err:
+                res["warning"] = err
+            return res
 
     def teardown_pdns(self):
         self.voice.stop()
@@ -2006,6 +2099,7 @@ class VolteDaemon:
                 "uri": self.my_uri,
                 "imsi": self.imsi,
                 "smsc": self.smsc,
+                "data_enabled": self._read_data_enabled(),
                 "ctnet_ip4": self.ctnet_ip4,
                 "ims_ip6": self.ue_ip6,
                 "pcscf": self.pcscf,
@@ -2054,6 +2148,20 @@ class VolteDaemon:
                 return {"ok": True, "uri": self.my_uri}
             except Exception as e:
                 return {"ok": False, "error": str(e)}
+        elif cmd == "data_on":
+            return self.start_data_pdn(persist=True)
+        elif cmd == "data_off":
+            return self.stop_data_pdn(persist=True)
+        elif cmd == "data_status":
+            return {
+                "ok": True,
+                "enabled": self._read_data_enabled(),
+                "connected": bool(self.data_hdl and self.ctnet_ip4),
+                "ip4": self.ctnet_ip4,
+                "gw4": self.ctnet_gw4,
+                "iface": RMNET_DATA,
+                "ims_registered": self.registered,
+            }
         return {"ok": False, "error": f"Unknown cmd: {cmd}"}
 
     def run(self):

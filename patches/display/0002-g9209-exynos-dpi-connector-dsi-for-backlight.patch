@@ -1,0 +1,31 @@
+From: G9209 Mainline Port <g9209@sadlinux.local>
+Date: Wed, 16 Dec 2026 08:30:00 +0800
+Subject: [PATCH] drm/exynos: report SM-G9209 DECON i80 OLED panel as DSI connector
+
+On Samsung Galaxy S6 (SM-G9209 / Exynos 7420), the internal panel is a
+MIPI DSI OLED (s6e3hf2) initialized by S-Boot and driven through
+exynos_drm_dpi in i80 mode, while exposing /sys/class/backlight/s6e3hf2.
+
+Desktop/mobile compositors such as DenialWM (brightness.rs::internal_connector)
+classify internal panels by connector prefix ("eDP-", "LVDS-", "DSI-") and
+bind the sole kernel backlight when connectors.len() == 1 && backlights.len() == 1.
+Reporting DRM_MODE_CONNECTOR_DSI ("DSI-1") instead of DRM_MODE_CONNECTOR_DPI
+("DPI-1") allows Denial Mobile's native brightness slider, auto-dim, and wake
+fade to control /sys/class/backlight/s6e3hf2 out of the box without modifying
+compositor binaries or changing DTB size (0 bytes DTB delta, module-only change
+in exynosdrm.ko).
+
+Note: When applying this optional patch, update /etc/denial/outputs.conf
+(DPI-1 -> DSI-1) and ~/.config/monitors.xml if switching back to GNOME.
+
+--- a/drivers/gpu/drm/exynos/exynos_drm_dpi.c
++++ b/drivers/gpu/drm/exynos/exynos_drm_dpi.c
+@@ -101,7 +101,7 @@ static int exynos_dpi_create_connector(struct drm_encoder *encoder)
+ 
+ 	ret = drm_connector_init(encoder->dev, connector,
+ 				 &exynos_dpi_connector_funcs,
+-				 DRM_MODE_CONNECTOR_DPI);
++				 DRM_MODE_CONNECTOR_DSI);
+ 	if (ret) {
+ 		DRM_DEV_ERROR(ctx->dev,
+ 			      "failed to initialize connector with drm\n");

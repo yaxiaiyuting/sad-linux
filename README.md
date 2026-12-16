@@ -6,7 +6,7 @@
 > 一台**能打电话、能发短信、能上 4G、能拍照**的 Debian 13 桌面 / 无头服务器。
 >
 > **内核**：Linux `7.4.0-rc5`（mainline，非 vendor）　**用户态**：Debian 13 `trixie` arm64
-> **桌面**：GNOME 48 / Wayland（Mesa 25 panfrost）　**语音**：PipeWire + ALSA UCM2
+> **桌面**：**Denial Mobile（⭐ 强烈推荐，原生触控外壳）** / GNOME 48 Wayland（Mesa 25 panfrost）　**语音**：PipeWire + ALSA UCM2
 > **版本**：`1.1`（2026-12-15）
 
 <p align="center">
@@ -124,11 +124,21 @@
 
 | 功能 | 状态 | 说明 |
 |---|---|---|
+| **Denial Mobile** | ⭐ **强烈推荐** | [DenialWM](https://denialwm.org/zh-cn/mobile) 0.7.3 arm64 触控优先 Wayland 外壳（Rust+Smithay+Flutter Impeller GLES 3.0 零拷贝直出），原生手势/通知/快捷面板/内置键盘/GPU 触控升频，一键安装见 `tools/g9209-install-denial.sh` |
 | **Debian 13** | ✅ | 13.8，glibc 2.41，systemd 257.13，GTK4 4.18.6 |
-| **GNOME 48** | ✅ | gnome-shell 48.7 + mutter 48.7 + Mesa 25.0.7，**Wayland** 会话 |
+| **GNOME 48** | ✅ | gnome-shell 48.7 + mutter 48.7 + Mesa 25.0.7，**Wayland** 会话（与 Denial 完整共存，随时一键切换） |
+| **桌面一键切换** | ✅ | `g9209-desktop denial-mobile \| denial-desktop \| gnome \| scale \| effect`（见 `tools/g9209-desktop.sh`） |
 | **无头模式** | ✅ | `g9209-headless-on/off`：熄屏 + 触摸断电 + 停合成器，`MemAvailable` 204 MB → **2438 MB** |
 | **zram 多级压缩** | ✅ | 主 lz4 + 二级 lz4hc，冷页重压缩实测 −20.5% |
 | **蓝牙** | ✅ | BCM4358 over UART；`hci0` UP RUNNING，出厂 MAC `43:58:A3:00:1F:AC` |
+
+> 📱 **强烈推荐触控桌面：Denial Mobile（<https://denialwm.org/zh-cn/mobile>）**
+>
+> 如果你打算真正拿这台 Galaxy S6 当 Linux 手机用，**强烈推荐直接装 Denial Mobile**！原生手机手势、最近任务、下拉通知与快捷面板、内置屏幕键盘、自动接管 Exynos 7420 大小核与 Panfrost GPU 触控升频，且与原有 GNOME 48 **零冲突共存**。
+>
+> - **一键安装**：`bash tools/g9209-install-denial.sh`（自动配好 `card0` + `panfrost renderD128` + `DENIAL_NO_VULKAN=1` + `scale=3.0`）
+> - **流畅度调优**：Mali-T760 跑全折射玻璃会略卡，推荐执行 `g9209-desktop effect blur`（均衡共享模糊）或 `g9209-desktop effect fast`（最流畅），随时可 `g9209-desktop gnome` 一键切回 GNOME。
+> - 完整适配坑位与调优指南见 `docs/桌面推荐-Denial-Mobile-SM-G9209适配与流畅度调优-20261216.md`。
 
 ---
 
@@ -589,7 +599,14 @@ g9209-headless-off    # 恢复：供电回来 + 重绑 stmfts + 点亮背光 + u
 | `docs/基带-网络锁解除-实测报告-20261209.md` | 解锁尝试的实测结果 |
 | ★ `基带-modem/` 目录 | **基带资料包**：现状 / 硬件协议链 / vendor 改动清单 / 关键坑 / 调查路线 / 外部 Issue 与 TeamNexus 线索 |
 
-### 2026-12-11 系统修复与指纹（最新）
+### 2026-12-16 强烈推荐桌面与系统优化（最新）
+
+| 文档 | 内容 |
+|---|---|
+| ⭐ `docs/桌面推荐-Denial-Mobile-SM-G9209适配与流畅度调优-20261216.md` | **强烈推荐桌面 Denial Mobile**：Debian 13 arm64 一键安装、Exynos+Panfrost GLES 3.0 适配、Mali-T760 流畅度调优与一键切回 GNOME |
+| `docs/优化进展报告-20261215.md` | 内核 `#25` 功耗/热控/GPU 调频/触摸电源/TE 冻屏修复、OSK 中文输入修复与桌面适配实测全记录 |
+
+### 2026-12-11 系统修复与指纹
 
 | 文档 | 内容 |
 |---|---|
@@ -688,6 +705,7 @@ GitHub 不能预览、无法 diff、每次修订产生完整新 blob。仓库里
 - **TeamNexus** — MDM9x35 的 PCIe/MHI/ESOC 实现（`android_kernel_samsung_exynos7420`），
   为基带工作提供了关键参考（详见 `基带-modem/07-外部Issue与TeamNexus线索.md`）
 - **Linux mainline** — arm_arch_timer / panfrost / exynos-drm / max77843 / mhi / rmnet / zram
+- **DenialWM** — 触控优先的 Flutter-native Wayland 合成器与移动外壳（<https://denialwm.org/zh-cn/mobile>），让 2015 年的 Galaxy S6 在主线 Linux 上也能拥有真正的现代手机桌面体验
 - **Debian / GNOME / PipeWire / GStreamer / libqmi / ModemManager** — 用户态全部现成
 
 ---

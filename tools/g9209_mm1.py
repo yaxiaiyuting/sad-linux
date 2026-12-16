@@ -616,6 +616,20 @@ class MM1Bridge:
     def _on_bearer_method(self, conn, sender, path, iface, method, params, inv):
         inv.return_value(None)
 
+    def notify_data_changed(self):
+        """Emit PropertiesChanged for Bearer/0 and Modem/0 when rmnet_data0 toggles."""
+        if not self.bus:
+            return
+        bprops = self._bearer_props()
+        state = MM_MODEM_STATE_CONNECTED if self.d.ctnet_ip4 else MM_MODEM_STATE_REGISTERED
+        self._emit_props(BEARER_PATH, "org.freedesktop.ModemManager1.Bearer", {
+            "Connected": bprops["Connected"],
+            "Ip4Config": bprops["Ip4Config"],
+        })
+        self._emit_props(MODEM_PATH, "org.freedesktop.ModemManager1.Modem", {
+            "State": GLib.Variant("i", state),
+        })
+
     # ------------------------------------------------------------------
     # Root / ObjectManager Handlers
     # ------------------------------------------------------------------

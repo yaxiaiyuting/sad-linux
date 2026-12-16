@@ -1,0 +1,7 @@
+{
+  "uuid": "g9209-osk-toggle@dsh",
+  "name": "G9209 On-Screen Keyboard Toggle",
+  "description": "Add a one-tap top-bar button to open/close GNOME 48 native on-screen keyboard in any app (including Electron/XWayland).",
+  "shell-version": ["48", "47", "46", "45"],
+  "version": 1
+}

@@ -26,6 +26,9 @@ HOTPLUG_BAD="$STATE_DIR/hotplug.bad"
 HOTPLUG_OK="$STATE_DIR/hotplug.ok"
 SELFTEST_FLAG=/etc/g9209/hotplug-selftest     # 存在此文件才做一次性 CPU_ON 自检
 GPU_DEVFREQ=/sys/class/devfreq/14ac0000.gpu
+GPU_PM_DELAY=/sys/devices/platform/soc@0/14ac0000.gpu/power/autosuspend_delay_ms
+SCHEDUTIL_RL=/sys/devices/system/cpu/cpufreq/schedutil/rate_limit_us
+THP_SHMEM=/sys/kernel/mm/transparent_hugepage/shmem_enabled
 T1_DELAY=5          # 灭屏后多久进入 Tier-1（大核 + GPU 降频/下线）
 T2_DELAY=30         # 灭屏后多久进入 Tier-2（小核降频/收敛）
 MAX_FAIL=3
@@ -220,22 +223,32 @@ gpu_lowest_freq() {
     tr ' ' '\n' < "$GPU_DEVFREQ/available_frequencies" | awk '/^[0-9]+$/' | sort -n | head -n 1
 }
 
+gpu_highest_freq() {
+    [ -r "$GPU_DEVFREQ/available_frequencies" ] || { echo 700000000; return; }
+    tr ' ' '\n' < "$GPU_DEVFREQ/available_frequencies" | awk '/^[0-9]+$/' | sort -n | tail -n 1
+}
+
 snapshot_dvfs() {
-    local tmp="$RESTORE_ENV.tmp" p name val gmin gmax
+    local tmp="$RESTORE_ENV.tmp" gmin
     : > "$tmp"
-    for p in $BIG_POLICIES $LITTLE_POLICIES; do
-        [ -r "$p/scaling_max_freq" ] || continue
-        name=$(basename "$p")
-        val=$(cat "$p/scaling_max_freq" 2>/dev/null || cat "$p/cpuinfo_max_freq" 2>/dev/null)
-        [ -n "$val" ] && echo "CPU_MAX_${name}=${val}" >> "$tmp"
-    done
+    # 仅记录用户是否显式拉高了 GPU min_freq（如 performance 档位）；
+    # CPU scaling_max_freq 与 GPU max_freq 可能含温控瞬态降频值，亮屏一律恢复硬件上限，
+    # 避免把瞬态温控限频永久锁死成用户上限！
     if [ -d "$GPU_DEVFREQ" ]; then
         gmin=$(cat "$GPU_DEVFREQ/min_freq" 2>/dev/null || echo "")
-        gmax=$(cat "$GPU_DEVFREQ/max_freq" 2>/dev/null || echo "")
         [ -n "$gmin" ] && echo "GPU_MIN=${gmin}" >> "$tmp"
-        [ -n "$gmax" ] && echo "GPU_MAX=${gmax}" >> "$tmp"
     fi
     mv -f "$tmp" "$RESTORE_ENV"
+}
+
+apply_interactive_tuning() {
+    # 1. schedutil rate_limit_us: 30000 -> 1000 us（消除 30 ms 调频滞后，匹配 60 Hz 帧周期）
+    [ -w "$SCHEDUTIL_RL" ] && echo 1000 > "$SCHEDUTIL_RL" 2>/dev/null || true
+    # 2. drm_gem_shmem 2MB THP: 将 Panfrost 15~60MB BO 分配/释放耗时降低 ~3x
+    [ -w "$THP_SHMEM" ] && echo within_size > "$THP_SHMEM" 2>/dev/null || true
+    # 3. 亮屏期间将 Mali-T760 runtime PM 挂起延时由 50ms 提至 2000ms，消除停顿 >50ms 后的冷唤醒卡顿
+    [ -w "$GPU_PM_DELAY" ] && echo 2000 > "$GPU_PM_DELAY" 2>/dev/null || true
+    [ -w "$GPU_DEVFREQ/polling_interval" ] && echo 20 > "$GPU_DEVFREQ/polling_interval" 2>/dev/null || true
 }
 
 dvfs_cap_policies() {
@@ -244,6 +257,10 @@ dvfs_cap_policies() {
         [ -w "$p/scaling_max_freq" ] || continue
         minf=$(cat "$p/cpuinfo_min_freq" 2>/dev/null || echo "")
         [ -n "$minf" ] || continue
+        # 先释放 touch-boost 可能拉高的 scaling_min_freq，避免 scaling_max_freq 写入失败
+        if [ -w "$p/scaling_min_freq" ] && [ "$(cat "$p/scaling_min_freq" 2>/dev/null)" != "$minf" ]; then
+            echo "$minf" > "$p/scaling_min_freq" 2>/dev/null || true
+        fi
         if [ "$(cat "$p/scaling_max_freq" 2>/dev/null)" != "$minf" ]; then
             echo "$minf" > "$p/scaling_max_freq" 2>/dev/null && changed=1
         fi
@@ -259,7 +276,9 @@ dvfs_tier1() {
         glow=$(gpu_lowest_freq)
         [ -n "$glow" ] && set_gpu_bounds "$glow" "$glow"
     fi
-    log "灭屏 Tier-1 DVFS: A57 限最低频, GPU 限 $(cat "$GPU_DEVFREQ/max_freq" 2>/dev/null || echo n/a) Hz"
+    # 灭屏后恢复 50ms GPU 快速下电以最大化待机省电
+    [ -w "$GPU_PM_DELAY" ] && echo 50 > "$GPU_PM_DELAY" 2>/dev/null || true
+    log "灭屏 Tier-1 DVFS: A57 限最低频, GPU 限 $(cat "$GPU_DEVFREQ/max_freq" 2>/dev/null || echo n/a) Hz (autosuspend=50ms)"
 }
 
 dvfs_tier2() {
@@ -268,26 +287,27 @@ dvfs_tier2() {
 }
 
 dvfs_restore() {
-    local p name var val gmin="" gmax=""
+    local p val gmin="" gmax=""
     if [ -r "$RESTORE_ENV" ]; then
         # shellcheck disable=SC1090
         . "$RESTORE_ENV"
     fi
     for p in $BIG_POLICIES $LITTLE_POLICIES; do
         [ -w "$p/scaling_max_freq" ] || continue
-        name=$(basename "$p")
-        var="CPU_MAX_${name}"
-        val="${!var:-}"
-        [ -n "$val" ] || val=$(cat "$p/cpuinfo_max_freq" 2>/dev/null || echo "")
+        val=$(cat "$p/cpuinfo_max_freq" 2>/dev/null || echo "")
         [ -n "$val" ] && echo "$val" > "$p/scaling_max_freq" 2>/dev/null || true
     done
     if [ -d "$GPU_DEVFREQ" ]; then
-        gmin="${GPU_MIN:-}"
-        gmax="${GPU_MAX:-}"
-        [ -n "$gmax" ] || gmax=$(tr ' ' '\n' < "$GPU_DEVFREQ/available_frequencies" 2>/dev/null | awk '/^[0-9]+$/' | sort -n | tail -n 1)
-        [ -n "$gmin" ] || gmin=$(gpu_lowest_freq)
+        gmax=$(gpu_highest_freq)
+        # 若 deniald 正在接管 GPU 交互提频（gpu_floor），保持 min_freq 为最低档让 deniald 自行升降
+        if pgrep -x deniald >/dev/null 2>&1; then
+            gmin=$(gpu_lowest_freq)
+        else
+            gmin="${GPU_MIN:-$(gpu_lowest_freq)}"
+        fi
         [ -n "$gmin" ] && [ -n "$gmax" ] && set_gpu_bounds "$gmin" "$gmax"
     fi
+    apply_interactive_tuning
     rm -f "$RESTORE_ENV"
     log "已恢复亮屏 DVFS: A53=$(for p in $LITTLE_POLICIES; do cat "$p/scaling_max_freq" 2>/dev/null; done) A57=$(for p in $BIG_POLICIES; do cat "$p/scaling_max_freq" 2>/dev/null; done) GPU=$(cat "$GPU_DEVFREQ/min_freq" 2>/dev/null || echo n/a)..$(cat "$GPU_DEVFREQ/max_freq" 2>/dev/null || echo n/a)"
 }
@@ -298,6 +318,7 @@ write_status() {
 
 # ---------- 主流程 ----------
 cpuidle_interlock
+apply_interactive_tuning
 detect_cores
 detect_policies
 build_policy
@@ -378,5 +399,9 @@ while :; do
             write_status
         fi
     fi
-    sleep 2
+    if [ "$STATE" = "on" ]; then
+        sleep 2
+    else
+        sleep 0.5
+    fi
 done

@@ -1,0 +1,13 @@
+[Unit]
+Description=G9209 Three-Button Navigation Remapper (BACK / HOME / RECENT for Denial Mobile & GNOME)
+After=systemd-udevd.service g9209-keys-rebind.service
+Wants=g9209-keys-rebind.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/touchkey-remap
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

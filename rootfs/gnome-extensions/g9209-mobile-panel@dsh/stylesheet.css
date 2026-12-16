@@ -1,0 +1,289 @@
+/* G9209 Mobile Panel & Notification Adaptation (720x1280 portrait @ scale=2.0) */
+
+/* ===== 1. 顶部状态栏 (#panel)：加大触控高度、字体与图标，消除小按钮难点击 ===== */
+#panel.g9209-mobile {
+  height: 46px;
+  font-size: 12.5pt;
+}
+
+#panel.g9209-mobile .panel-button {
+  -natural-hpadding: 8px;
+  -minimum-hpadding: 4px;
+  min-width: 38px;
+}
+
+#panel.g9209-mobile .panel-button .system-status-icon {
+  icon-size: 21px;
+  padding: 0 2px;
+  margin: 0 2px;
+}
+
+#panel.g9209-mobile .panel-button .panel-status-indicators-box,
+#panel.g9209-mobile .panel-button .panel-status-menu-box {
+  spacing: 5px;
+}
+
+#panel.g9209-mobile .panel-button .panel-status-indicators-box > .system-status-icon,
+#panel.g9209-mobile .panel-button .panel-status-menu-box > .system-status-icon {
+  padding: 0;
+  margin: 0 1px;
+}
+
+#panel.g9209-mobile .appindicator-box StIcon {
+  icon-size: 21px;
+}
+
+#panel.g9209-mobile .panel-button#panelActivities StBoxLayout {
+  padding: 0 4px;
+  spacing: 6px;
+}
+
+#panel.g9209-mobile .panel-button#panelActivities .workspace-dot {
+  min-width: 10px;
+  min-height: 10px;
+}
+
+#panel.g9209-mobile .panel-button.clock-display .clock {
+  padding: 0 10px;
+}
+
+#panel.g9209-mobile .panel-button.clock-display .messages-indicator {
+  icon-size: 18px;
+}
+
+/* ===== 2. 顶部通知与日历下拉面板 (.datemenu-popover)：竖屏纵向堆叠防错位溢出 + 放大触控区 ===== */
+.datemenu-popover.g9209-portrait {
+  border-radius: 26px;
+  padding: 14px;
+  font-size: 12.5pt;
+}
+
+.datemenu-popover.g9209-portrait .message-list,
+.datemenu-popover.g9209-portrait .message-list:ltr,
+.datemenu-popover.g9209-portrait .message-list:rtl {
+  width: 560px;
+  min-height: 140px;
+  max-height: 390px;
+  border-width: 0;
+  border-right-width: 0;
+  border-left-width: 0;
+  border-bottom-width: 1px;
+  border-color: rgba(255, 255, 255, 0.14);
+  margin-left: 0;
+  margin-right: 0;
+  margin-bottom: 10px;
+  padding-left: 0;
+  padding-right: 0;
+  padding-bottom: 10px;
+}
+
+.datemenu-popover.g9209-portrait .message-list .message-list-placeholder > StIcon {
+  icon-size: 48px;
+  margin-bottom: 8px;
+}
+
+.datemenu-popover.g9209-portrait .message-view,
+.datemenu-popover.g9209-portrait .message-view:ltr,
+.datemenu-popover.g9209-portrait .message-view:rtl {
+  margin-left: 0;
+  margin-right: 0;
+}
+
+.datemenu-popover.g9209-portrait .message-list-controls {
+  padding: 10px 4px 4px;
+  spacing: 10px;
+}
+
+.datemenu-popover.g9209-portrait .message-list-clear-button {
+  padding: 10px 20px;
+  min-height: 42px;
+  border-radius: 999px;
+}
+
+.datemenu-popover.g9209-portrait .datemenu-calendar-column,
+.datemenu-popover.g9209-portrait .datemenu-calendar-column:ltr,
+.datemenu-popover.g9209-portrait .datemenu-calendar-column:rtl {
+  width: 560px;
+  margin-left: 0;
+  margin-right: 0;
+  spacing: 8px;
+}
+
+.datemenu-popover.g9209-portrait .datemenu-today-button {
+  padding: 10px 14px;
+  border-radius: 14px;
+}
+
+.datemenu-popover.g9209-portrait .datemenu-displays-section {
+  max-height: 180px;
+}
+
+.datemenu-popover.g9209-portrait .calendar .calendar-month-header .pager-button {
+  width: 44px;
+  height: 44px;
+  border-radius: 999px;
+}
+
+.datemenu-popover.g9209-portrait .calendar .calendar-month-header .calendar-change-month-back StIcon,
+.datemenu-popover.g9209-portrait .calendar .calendar-month-header .calendar-change-month-forward StIcon {
+  icon-size: 20px;
+}
+
+.datemenu-popover.g9209-portrait .calendar .calendar-month-header .calendar-month-label {
+  font-size: 13pt;
+  padding: 10px 0;
+  width: 12em;
+}
+
+.datemenu-popover.g9209-portrait .calendar .calendar-day-heading {
+  font-size: 11pt;
+  padding: 6px;
+  margin: 2px;
+}
+
+.datemenu-popover.g9209-portrait .calendar .calendar-day {
+  width: 52px;
+  height: 44px;
+  margin: 3px;
+  font-size: 11.5pt;
+}
+
+/* 通知卡片与关闭/展开按钮放大触控区 */
+.message {
+  padding: 10px 12px;
+  border-radius: 16px;
+}
+
+.message .message-header .message-close-button,
+.message .message-header .message-expand-button {
+  padding: 8px;
+  min-width: 38px;
+  min-height: 38px;
+}
+
+.message .message-header .message-close-button StIcon,
+.message .message-header .message-expand-button StIcon {
+  icon-size: 18px;
+}
+
+.message-notification-group .message-collapse-button {
+  padding: 8px 14px !important;
+  min-height: 38px;
+}
+
+.message .message-title {
+  font-size: 12.5pt;
+}
+
+.message .message-body {
+  font-size: 11.5pt;
+}
+
+/* 顶部弹出通知横幅：限制宽度不超过工作区，不与左侧 Dock 冲突 */
+#notification-container.g9209-portrait .notification-banner {
+  width: 580px;
+  min-height: 76px;
+  border-radius: 18px;
+  margin: 8px;
+  font-size: 12.5pt;
+}
+
+/* 开关按钮加大（勿扰开关等） */
+.toggle-switch {
+  width: 56px;
+}
+
+.toggle-switch .handle {
+  width: 26px;
+  height: 26px;
+  margin: 4px;
+}
+
+/* ===== 3. 右上角快捷设置面板 (.quick-settings)：大圆角药丸按钮 + 易拖动滑条 ===== */
+.quick-settings.g9209-portrait {
+  padding: 16px;
+  border-radius: 28px;
+  font-size: 12.5pt;
+}
+
+.quick-settings.g9209-portrait .quick-settings-grid {
+  spacing-rows: 12px;
+  spacing-columns: 12px;
+}
+
+.quick-settings.g9209-portrait .quick-toggle,
+.quick-settings.g9209-portrait .quick-toggle-has-menu {
+  min-width: 264px;
+  max-width: 264px;
+  min-height: 58px;
+}
+
+.quick-settings.g9209-portrait .quick-toggle-has-menu .quick-toggle {
+  min-width: auto;
+  max-width: auto;
+}
+
+.quick-settings.g9209-portrait .quick-toggle .quick-toggle-icon {
+  icon-size: 22px;
+}
+
+.quick-settings.g9209-portrait .quick-toggle-has-menu .quick-toggle-menu-button {
+  padding: 0 14px;
+  min-width: 44px;
+}
+
+.quick-settings.g9209-portrait .icon-button,
+.quick-settings.g9209-portrait .button {
+  padding: 11px;
+  min-height: 46px;
+}
+
+.quick-settings.g9209-portrait .quick-settings-system-item .icon-button {
+  min-width: 46px;
+  min-height: 46px;
+  padding: 11px;
+}
+
+.quick-settings.g9209-portrait .quick-settings-system-item .icon-button StIcon {
+  icon-size: 22px;
+}
+
+.quick-settings.g9209-portrait .quick-slider .icon-button {
+  padding: 10px;
+  min-width: 44px;
+  min-height: 44px;
+}
+
+.quick-settings.g9209-portrait .quick-slider .icon-button StIcon {
+  icon-size: 22px;
+}
+
+.quick-settings.g9209-portrait .quick-slider .slider-bin {
+  padding: 12px 6px;
+}
+
+.quick-settings.g9209-portrait .quick-slider .slider {
+  -barlevel-height: 10px;
+  -slider-handle-radius: 13px;
+}
+
+.quick-settings.g9209-portrait .quick-toggle-menu {
+  border-radius: 22px;
+  margin: 10px 4px 0;
+  padding: 10px;
+}
+
+.quick-settings.g9209-portrait .quick-toggle-menu .popup-menu-item > StIcon {
+  icon-size: 20px;
+}
+
+/* ===== 4. 顶栏各类弹出菜单（应用程序/输入法/快捷子菜单/托盘菜单）：加大行高更易点按 ===== */
+.popup-menu-item {
+  padding: 10px 14px;
+  min-height: 42px;
+  font-size: 12pt;
+}
+
+.apps-menu {
+  width: 340px;
+}

@@ -1,0 +1,14 @@
+[Unit]
+Description=SM-G9209 Denial Mobile Cellular D-Bus Bridge (org.dmail)
+After=dbus.service g9209-modem.service
+Wants=g9209-modem.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -u /usr/local/bin/g9209-dmail.py
+Restart=always
+RestartSec=3
+TimeoutStopSec=5s
+
+[Install]
+WantedBy=multi-user.target

@@ -30,7 +30,10 @@ def usage():
         "  audio speaker|earpiece|headphones  Switch call audio output\n"
         "  sms <number> <text...>      Send SMS over IMS (ASCII or Chinese)\n"
         "  inbox [N]                   Show latest N sent/received SMS messages\n"
-        "  reregister                  Force IMS re-registration"
+        "  reregister                  Force IMS re-registration\n"
+        "  data-on                     Enable 4G mobile data PDN (rmnet_data0)\n"
+        "  data-off                    Disable 4G mobile data PDN (keeps VoLTE IMS)\n"
+        "  data-status                 Show 4G mobile data PDN status"
     )
     sys.exit(1)
 
@@ -44,6 +47,12 @@ elif cmd == "call" and len(sys.argv) >= 3:
     res = rpc({"cmd": "call", "number": sys.argv[2]})
 elif cmd in ("answer", "hangup", "reject", "reregister"):
     res = rpc({"cmd": cmd})
+elif cmd == "data-on":
+    res = rpc({"cmd": "data_on"})
+elif cmd == "data-off":
+    res = rpc({"cmd": "data_off"})
+elif cmd == "data-status":
+    res = rpc({"cmd": "data_status"})
 elif cmd == "dtmf" and len(sys.argv) >= 3:
     res = rpc({"cmd": "dtmf", "digit": sys.argv[2]})
 elif cmd == "audio" and len(sys.argv) >= 3:

@@ -1,0 +1,285 @@
+--- a/drivers/gpu/drm/exynos/exynos_drm_drv.h
++++ b/drivers/gpu/drm/exynos/exynos_drm_drv.h
+@@ -150,6 +150,10 @@
+ 			      struct exynos_drm_plane *plane);
+ 	void (*atomic_flush)(struct exynos_drm_crtc *crtc);
+ 	void (*te_handler)(struct exynos_drm_crtc *crtc);
++	bool (*get_vblank_timestamp)(struct exynos_drm_crtc *crtc,
++				     int *max_error,
++				     ktime_t *vblank_time,
++				     bool in_vblank_irq);
+ };
+ 
+ struct exynos_drm_clk {
+--- a/drivers/gpu/drm/exynos/exynos_drm_crtc.c
++++ b/drivers/gpu/drm/exynos/exynos_drm_crtc.c
+@@ -173,6 +173,22 @@
+ 		exynos_crtc->ops->disable_vblank(exynos_crtc);
+ }
+ 
++static bool exynos_drm_crtc_get_vblank_timestamp(struct drm_crtc *crtc,
++						 int *max_error,
++						 ktime_t *vblank_time,
++						 bool in_vblank_irq)
++{
++	struct exynos_drm_crtc *exynos_crtc = to_exynos_crtc(crtc);
++
++	if (exynos_crtc->ops->get_vblank_timestamp)
++		return exynos_crtc->ops->get_vblank_timestamp(exynos_crtc,
++							      max_error,
++							      vblank_time,
++							      in_vblank_irq);
++
++	return false;
++}
++
+ static const struct drm_crtc_funcs exynos_crtc_funcs = {
+ 	.set_config	= drm_atomic_helper_set_config,
+ 	.page_flip	= drm_atomic_helper_page_flip,
+@@ -182,6 +198,7 @@
+ 	.atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
+ 	.enable_vblank = exynos_drm_crtc_enable_vblank,
+ 	.disable_vblank = exynos_drm_crtc_disable_vblank,
++	.get_vblank_timestamp = exynos_drm_crtc_get_vblank_timestamp,
+ };
+ 
+ struct exynos_drm_crtc *exynos_drm_crtc_create(struct drm_device *drm_dev,
+--- a/drivers/gpu/drm/exynos/exynos7_drm_decon.c
++++ b/drivers/gpu/drm/exynos/exynos7_drm_decon.c
+@@ -175,6 +175,26 @@
+ static bool dsh_te_debug;
+ module_param_named(te_debug, dsh_te_debug, bool, 0644);
+ 
++/*
++ * Command-mode (i80) TE-edge vblank timestamping:
++ *   FRAME_DONE fires ~11-14 ms AFTER the hardware TE edge that latched and
++ *   started the MIPI DSI transfer. Reporting the actual TE rising-edge
++ *   timestamp lets atomic Wayland compositors (Denial/Volition, Mutter, KWin)
++ *   pace commits before the next TE edge (60 FPS) instead of sleeping past it
++ *   and getting trapped at 30 FPS.
++ */
++static bool dsh_te_vblank_ts = true;
++module_param_named(te_vblank_ts, dsh_te_vblank_ts, bool, 0644);
++MODULE_PARM_DESC(te_vblank_ts, "Report hardware TE rising edge as i80 vblank timestamp");
++
++static int dsh_te_ts_bias_us;
++module_param_named(te_ts_bias_us, dsh_te_ts_bias_us, int, 0644);
++MODULE_PARM_DESC(te_ts_bias_us, "Optional extra lead subtracted from TE vblank timestamp [usec]");
++
++static unsigned int dsh_te_to_fd_us;
++module_param_named(te_to_fd_us, dsh_te_to_fd_us, uint, 0444);
++MODULE_PARM_DESC(te_to_fd_us, "Last measured TE-to-FRAME_DONE MIPI DSI transfer time [usec]");
++
+ /* te_triggers counts TE edges observed after an arm, not completed transfers.
+  * frame_done measures transfers; compare both without per-frame printk. */
+ static unsigned long dsh_te_edges, dsh_te_triggers, dsh_te_fallbacks;
+@@ -260,6 +280,10 @@
+ 	struct timer_list		te_fallback;	/* TE 不来时的兜底触发 */
+ 	spinlock_t			te_lock;
+ 	unsigned long			te_deadline;
++	u64				te_arm_ns;	/* arm HWTRIGMASK 时的单调时钟 */
++	ktime_t				te_last_ktime;		/* 最近一次 TE 上升沿 */
++	ktime_t				te_trigger_ktime;	/* 触发当前帧传输的 TE 上升沿 */
++	ktime_t				te_reported_ktime;	/* 上次返回给 DRM 的单调时间戳 */
+ };
+ 
+ /* DSH 2026-10-23: 前向声明 —— dsh_dsim_* 定义在文件后半部分，
+@@ -815,42 +839,41 @@
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&ctx->te_lock, flags);
+-	ctx->te_jiffies = jiffies;
+-	ctx->te_seen = true;
+-	cnt = ++ctx->te_cnt;
+-	dsh_te_edges++;
+-
+-	if (dsh_te_debug && (cnt <= 4 || !(cnt % 512)))
+-		pr_err(DSH_DISP_TAG " te: irq#%u lvl=%d TRIGCON=%08x VIDINTCON1=%08x pend=%d\n",
+-		       cnt, gpiod_get_value(ctx->te_gpio),
+-		       readl(ctx->regs + TRIGCON),
+-		       readl(ctx->regs + VIDINTCON1), ctx->te_pending);
++	{
++		ktime_t te_now = ktime_get();
+ 
+-	if (ctx->te_pending && !ctx->suspended) {
+-		u32 tval;
++		ctx->te_jiffies = jiffies;
++		ctx->te_seen = true;
++		ctx->te_last_ktime = te_now;
++		cnt = ++ctx->te_cnt;
++		dsh_te_edges++;
++
++		if (dsh_te_debug && (cnt <= 4 || !(cnt % 512)))
++			pr_err(DSH_DISP_TAG " te: irq#%u lvl=%d TRIGCON=%08x VIDINTCON1=%08x pend=%d\n",
++			       cnt, gpiod_get_value(ctx->te_gpio),
++			       readl(ctx->regs + TRIGCON),
++			       readl(ctx->regs + VIDINTCON1), ctx->te_pending);
+ 
+-		ctx->te_pending = false;
+-		timer_delete(&ctx->te_fallback);
+-		dsh_te_triggers++;
++		if (ctx->te_pending && !ctx->suspended) {
++			/*
++			 * 防止过期 TE 边沿竞态导致的 flip_done / vblank 永久卡死：
++			 * 若物理 TE 上升沿发生在 decon_atomic_flush() 写 HWTRIGMASK 之前，
++			 * 刚释放 te_lock 时待决的 GPIO EINT 会立刻进入本 ISR，但 DECON 硬件
++			 * 并未启动传输。此处：
++			 *   1) arm 后 <500us 内的边沿视为过期 TE，保留 HWTRIGMASK 等下一帧 TE；
++			 *   2) 绝不在此处删 te_fallback，改由真正收到硬件 FRAME_DONE 中断
++			 *      (decon_irq_handler) 时再取消兜底定时器。
++			 */
++			if (ktime_get_mono_fast_ns() - ctx->te_arm_ns >= 500000ULL) {
++				u32 tval;
+ 
+-		/*
+-		 * DSH 2026-10-25: 重新屏蔽硬件触发。
+-		 *
+-		 * TRIGCON bit4 (HWTRIGMASK_DISPIF0) 的实际语义是 **UNMASK**
+-		 * （置 1 = 允许硬件在 TE 边沿触发）。而 TRIGCON bit6
+-		 * (HWTRIG_AUTO_MASK) 在 7420 上**不生效** —— 实测：
+-		 *   · flush 里 arm（bit4=1）之后，每个 TE 都会重传同一帧
+-		 *   · 空闲时 buffer 地址变化 0 次/秒，但 frame_done 仍 20~60 次/秒
+-		 *   · 手动清掉 bit4 后，重传立刻降到 0 次/秒
+-		 *
+-		 * 后果：DSIM 被同一帧的重传占满，真实更新要等上一次传输完成，
+-		 *       多出一整帧延迟 —— 表现为滑动时的"抽搐"。
+-		 *
+-		 * 所以触发过一次就立刻重新屏蔽，下次 flush 再 arm。
+-		 */
+-		tval = readl(ctx->regs + TRIGCON);
+-		tval &= ~TRIGCON_HWTRIGMASK_DISPIF0;
+-		writel(tval, ctx->regs + TRIGCON);
++				dsh_te_triggers++;
++				ctx->te_trigger_ktime = te_now;
++				tval = readl(ctx->regs + TRIGCON);
++				tval &= ~TRIGCON_HWTRIGMASK_DISPIF0;
++				writel(tval, ctx->regs + TRIGCON);
++			}
++		}
+ 	}
+ 	spin_unlock_irqrestore(&ctx->te_lock, flags);
+ 
+@@ -949,6 +972,7 @@
+ 			/* Bit 4 is an UNMASK enable despite its MASK name. */
+ 			writel(val | TRIGCON_HWTRIGMASK_DISPIF0,
+ 			       ctx->regs + TRIGCON);
++			ctx->te_arm_ns = ktime_get_mono_fast_ns();
+ 		} else {
+ 			ctx->te_pending = false;
+ 			timer_delete(&ctx->te_fallback);
+@@ -1085,6 +1109,9 @@
+ 
+ 	spin_lock_irqsave(&ctx->te_lock, flags);
+ 	ctx->te_pending = false;
++	ctx->te_last_ktime = 0;
++	ctx->te_trigger_ktime = 0;
++	ctx->te_reported_ktime = 0;
+ 	spin_unlock_irqrestore(&ctx->te_lock, flags);
+ 	timer_delete_sync(&ctx->te_fallback);
+ 
+@@ -1113,6 +1140,67 @@
+ 	pm_runtime_put_sync(ctx->dev);
+ }
+ 
++static bool decon_get_vblank_timestamp(struct exynos_drm_crtc *crtc,
++				       int *max_error,
++				       ktime_t *vblank_time,
++				       bool in_vblank_irq)
++{
++	struct decon_context *ctx = crtc->ctx;
++	unsigned long flags;
++	ktime_t now, t, last;
++	s64 age_us, adv_us;
++	int bias;
++
++	if (!dsh_te_vblank_ts || !ctx->i80_if || !dsh_te_sync || ctx->suspended)
++		return false;
++
++	now = ktime_get();
++	bias = clamp(dsh_te_ts_bias_us, 0, 10000);
++
++	spin_lock_irqsave(&ctx->te_lock, flags);
++	if (!ctx->te_seen) {
++		spin_unlock_irqrestore(&ctx->te_lock, flags);
++		return false;
++	}
++	last = ctx->te_reported_ktime;
++	if (in_vblank_irq) {
++		t = ctx->te_trigger_ktime;
++		if (!t || (last && t <= last))
++			t = ctx->te_last_ktime;
++	} else {
++		t = ctx->te_last_ktime;
++	}
++	if (!t) {
++		spin_unlock_irqrestore(&ctx->te_lock, flags);
++		return false;
++	}
++	t = ktime_sub_us(t, bias);
++	age_us = ktime_us_delta(now, t);
++	if (age_us < 0 || age_us > 30000) {
++		ctx->te_reported_ktime = now;
++		spin_unlock_irqrestore(&ctx->te_lock, flags);
++		return false;
++	}
++	adv_us = last ? ktime_us_delta(t, last) : 20000;
++	if (in_vblank_irq) {
++		if (adv_us < 8500) {
++			ctx->te_reported_ktime = now;
++			spin_unlock_irqrestore(&ctx->te_lock, flags);
++			return false;
++		}
++	} else if (adv_us < 0) {
++		spin_unlock_irqrestore(&ctx->te_lock, flags);
++		return false;
++	}
++	ctx->te_reported_ktime = t;
++	spin_unlock_irqrestore(&ctx->te_lock, flags);
++
++	*vblank_time = t;
++	if (max_error)
++		*max_error = 50000;
++	return true;
++}
++
+ static const struct exynos_drm_crtc_ops decon_crtc_ops = {
+ 	.atomic_enable = decon_atomic_enable,
+ 	.atomic_disable = decon_atomic_disable,
+@@ -1122,6 +1210,7 @@
+ 	.update_plane = decon_update_plane,
+ 	.disable_plane = decon_disable_plane,
+ 	.atomic_flush = decon_atomic_flush,
++	.get_vblank_timestamp = decon_get_vblank_timestamp,
+ };
+ 
+ 
+@@ -1147,6 +1236,29 @@
+ 	writel(clear_bit, ctx->regs + VIDINTCON1);
+ 	dsh_frame_done++;
+ 
++	if (ctx->i80_if) {
++		unsigned long flags;
++
++		spin_lock_irqsave(&ctx->te_lock, flags);
++		if (ctx->te_trigger_ktime) {
++			s64 dt = ktime_us_delta(ktime_get(), ctx->te_trigger_ktime);
++
++			if (dt > 0 && dt < 100000)
++				dsh_te_to_fd_us = (unsigned int)dt;
++		}
++		if (ctx->te_pending) {
++			u32 tval = readl(ctx->regs + TRIGCON);
++
++			ctx->te_pending = false;
++			timer_delete(&ctx->te_fallback);
++			if (tval & TRIGCON_HWTRIGMASK_DISPIF0) {
++				tval &= ~TRIGCON_HWTRIGMASK_DISPIF0;
++				writel(tval, ctx->regs + TRIGCON);
++			}
++		}
++		spin_unlock_irqrestore(&ctx->te_lock, flags);
++	}
++
+ 	drm_dev = READ_ONCE(ctx->drm_dev);
+ 	if (!drm_dev || !drm_dev_has_vblank(drm_dev) || IS_ERR_OR_NULL(ctx->crtc))
+ 		goto out;
