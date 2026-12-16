@@ -73,6 +73,7 @@ class SimWatcher:
         self.txid = 1
         self.ctl_txid = 1
         self.last_recovery = 0.0
+        self.connected_at = 0.0
         self.prev_slots = {}
 
     def _recv_qmux(self):
@@ -163,6 +164,7 @@ class SimWatcher:
         # Subscribe to UIM Card Status Indications (0x0032)
         self._uim_req(0x002E, struct.pack("<BHI", 0x01, 4, 0x00000001))
         self.sock.setblocking(False)
+        self.connected_at = time.monotonic()
         LOG.info("Listening for QMI UIM Card Status Indications (cid=%d)...", self.cid)
 
     def close(self):
@@ -207,11 +209,20 @@ class SimWatcher:
             return
 
         # Case 2: Hotplug indication moved slot 1/2 into error: no-atr-received (3)
-        # (Wait briefly for mechanical bounce, try QMI power-cycle, else reset modem)
+        # Ignore MDM9635's initial empty-slot probe right after modem boot (first 8s,
+        # transitioning straight from initial (0,0) with no previously-present SIM).
         if is_indication and any(
             cur[idx] == (2, 3) and old.get(idx) != (2, 3)
             for idx in cur
         ):
+            since_conn = time.monotonic() - self.connected_at
+            had_present = any(cs == 1 for cs, _ in old.values())
+            if since_conn < 8.0 and not had_present:
+                LOG.info(
+                    "Ignoring initial post-boot no-atr-received probe (%.1fs after connect, no prior SIM)",
+                    since_conn,
+                )
+                return
             LOG.info("Detected SIM hotplug ATR failure (no-atr-received); settling 1.5s...")
             time.sleep(1.5)
             # Try clean QMI power-cycle on Slot 1 first

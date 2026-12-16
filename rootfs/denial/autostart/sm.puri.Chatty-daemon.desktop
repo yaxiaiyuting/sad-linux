@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=Chats (daemon)
+Exec=/bin/sh -c "sleep 8 && exec /usr/bin/chatty --gapplication-service"
+NoDisplay=true

@@ -1,0 +1,361 @@
+diff --git a/drivers/gpu/drm/exynos/exynos7_drm_decon.c b/drivers/gpu/drm/exynos/exynos7_drm_decon.c
+index 986ef33..c39b97e 100644
+--- a/drivers/gpu/drm/exynos/exynos7_drm_decon.c
++++ b/drivers/gpu/drm/exynos/exynos7_drm_decon.c
+@@ -175,6 +175,26 @@ module_param_named(te_sync, dsh_te_sync, bool, 0644);
+ static bool dsh_te_debug;
+ module_param_named(te_debug, dsh_te_debug, bool, 0644);
+ 
++/*
++ * Command-mode (i80) TE-edge vblank timestamping:
++ *   FRAME_DONE fires ~11-14 ms AFTER the hardware TE edge that latched and
++ *   started the MIPI DSI transfer. Reporting the actual TE rising-edge
++ *   timestamp lets atomic Wayland compositors (Denial/Volition, Mutter, KWin)
++ *   pace commits before the next TE edge (60 FPS) instead of sleeping past it
++ *   and getting trapped at 30 FPS.
++ */
++static bool dsh_te_vblank_ts = true;
++module_param_named(te_vblank_ts, dsh_te_vblank_ts, bool, 0644);
++MODULE_PARM_DESC(te_vblank_ts, "Report hardware TE rising edge as i80 vblank timestamp");
++
++static int dsh_te_ts_bias_us;
++module_param_named(te_ts_bias_us, dsh_te_ts_bias_us, int, 0644);
++MODULE_PARM_DESC(te_ts_bias_us, "Optional extra lead subtracted from TE vblank timestamp [usec]");
++
++static unsigned int dsh_te_to_fd_us;
++module_param_named(te_to_fd_us, dsh_te_to_fd_us, uint, 0444);
++MODULE_PARM_DESC(te_to_fd_us, "Last measured TE-to-FRAME_DONE MIPI DSI transfer time [usec]");
++
+ /* te_triggers counts TE edges observed after an arm, not completed transfers.
+  * frame_done measures transfers; compare both without per-frame printk. */
+ static unsigned long dsh_te_edges, dsh_te_triggers, dsh_te_fallbacks;
+@@ -244,6 +264,7 @@ struct decon_context {
+ 	struct dsh_boot_fb boot_fb;
+ 
+ 	/* DSH: DSIM DCS 亮度/熄屏通道（S-Boot 配好的孤儿 DSIM） */
++	struct mutex			dsim_lock;
+ 	void __iomem			*dsim_regs;
+ 	struct backlight_device		*bl_dev;
+ 	bool				panel_off;
+@@ -261,12 +282,16 @@ struct decon_context {
+ 	spinlock_t			te_lock;
+ 	unsigned long			te_deadline;
+ 	u64				te_arm_ns;	/* arm HWTRIGMASK 时的单调时钟 */
++	ktime_t				te_last_ktime;		/* 最近一次 TE 上升沿 */
++	ktime_t				te_trigger_ktime;	/* 触发当前帧传输的 TE 上升沿 */
++	ktime_t				te_reported_ktime;	/* 上次返回给 DRM 的单调时间戳 */
+ };
+ 
+ /* DSH 2026-10-23: 前向声明 —— dsh_dsim_* 定义在文件后半部分，
+  * 但 decon_atomic_enable/disable（约 800 行）就要用它们。
+  * 不加声明会触发 implicit-function-declaration 错误。
+  */
++static int dsh_dsim_dcs_write(struct decon_context *ctx, const u8 *buf, int len);
+ static int dsh_dsim_display(struct decon_context *ctx, bool on);
+ static int dsh_dsim_set_level(struct decon_context *ctx, unsigned int level);
+ 
+@@ -816,34 +841,40 @@ static irqreturn_t decon_te_irq(int irq, void *dev_id)
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&ctx->te_lock, flags);
+-	ctx->te_jiffies = jiffies;
+-	ctx->te_seen = true;
+-	cnt = ++ctx->te_cnt;
+-	dsh_te_edges++;
+-
+-	if (dsh_te_debug && (cnt <= 4 || !(cnt % 512)))
+-		pr_err(DSH_DISP_TAG " te: irq#%u lvl=%d TRIGCON=%08x VIDINTCON1=%08x pend=%d\n",
+-		       cnt, gpiod_get_value(ctx->te_gpio),
+-		       readl(ctx->regs + TRIGCON),
+-		       readl(ctx->regs + VIDINTCON1), ctx->te_pending);
+-
+-	if (ctx->te_pending && !ctx->suspended) {
+-		/*
+-		 * 防止过期 TE 边沿竞态导致的 flip_done / vblank 永久卡死：
+-		 * 若物理 TE 上升沿发生在 decon_atomic_flush() 写 HWTRIGMASK 之前，
+-		 * 刚释放 te_lock 时待决的 GPIO EINT 会立刻进入本 ISR，但 DECON 硬件
+-		 * 并未启动传输。此处：
+-		 *   1) arm 后 <500us 内的边沿视为过期 TE，保留 HWTRIGMASK 等下一帧 TE；
+-		 *   2) 绝不在此处删 te_fallback，改由真正收到硬件 FRAME_DONE 中断
+-		 *      (decon_irq_handler) 时再取消兜底定时器。
+-		 */
+-		if (ktime_get_mono_fast_ns() - ctx->te_arm_ns >= 500000ULL) {
+-			u32 tval;
++	{
++		ktime_t te_now = ktime_get();
++
++		ctx->te_jiffies = jiffies;
++		ctx->te_seen = true;
++		ctx->te_last_ktime = te_now;
++		cnt = ++ctx->te_cnt;
++		dsh_te_edges++;
+ 
+-			dsh_te_triggers++;
+-			tval = readl(ctx->regs + TRIGCON);
+-			tval &= ~TRIGCON_HWTRIGMASK_DISPIF0;
+-			writel(tval, ctx->regs + TRIGCON);
++		if (dsh_te_debug && (cnt <= 4 || !(cnt % 512)))
++			pr_err(DSH_DISP_TAG " te: irq#%u lvl=%d TRIGCON=%08x VIDINTCON1=%08x pend=%d\n",
++			       cnt, gpiod_get_value(ctx->te_gpio),
++			       readl(ctx->regs + TRIGCON),
++			       readl(ctx->regs + VIDINTCON1), ctx->te_pending);
++
++		if (ctx->te_pending && !ctx->suspended) {
++			/*
++			 * 防止过期 TE 边沿竞态导致的 flip_done / vblank 永久卡死：
++			 * 若物理 TE 上升沿发生在 decon_atomic_flush() 写 HWTRIGMASK 之前，
++			 * 刚释放 te_lock 时待决的 GPIO EINT 会立刻进入本 ISR，但 DECON 硬件
++			 * 并未启动传输。此处：
++			 *   1) arm 后 <500us 内的边沿视为过期 TE，保留 HWTRIGMASK 等下一帧 TE；
++			 *   2) 绝不在此处删 te_fallback，改由真正收到硬件 FRAME_DONE 中断
++			 *      (decon_irq_handler) 时再取消兜底定时器。
++			 */
++			if (ktime_get_mono_fast_ns() - ctx->te_arm_ns >= 500000ULL) {
++				u32 tval;
++
++				dsh_te_triggers++;
++				ctx->te_trigger_ktime = te_now;
++				tval = readl(ctx->regs + TRIGCON);
++				tval &= ~TRIGCON_HWTRIGMASK_DISPIF0;
++				writel(tval, ctx->regs + TRIGCON);
++			}
+ 		}
+ 	}
+ 	spin_unlock_irqrestore(&ctx->te_lock, flags);
+@@ -1060,13 +1091,22 @@ static void decon_atomic_enable(struct exynos_drm_crtc *crtc)
+ 	decon_commit(ctx->crtc);
+ 	pr_err(DSH_DISP_TAG " decon: atomic_enable done\n");
+ 
++	mutex_lock(&ctx->dsim_lock);
+ 	ctx->suspended = false;
+ 
+-	/* DSH: 唤醒 / DPMS on —— 让面板重新发光并恢复亮度 */
++	/* DSH: 唤醒 / DPMS on —— 让面板重新发光、自动开启 TE 同步并恢复亮度 */
+ 	if (ctx->bl_dev) {
+ 		dsh_dsim_display(ctx, true);
++		if (ctx->i80_if && dsh_te_sync && ctx->dsim_regs) {
++			static const u8 tear_on[2] = { 0x35, 0x00 };
++			int te_ret = dsh_dsim_dcs_write(ctx, tear_on, 2);
++
++			pr_info(DSH_DISP_TAG " decon: auto SET_TEAR_ON (0x35 0x00) -> %d\n",
++				te_ret);
++		}
+ 		dsh_dsim_set_level(ctx, ctx->bl_dev->props.brightness);
+ 	}
++	mutex_unlock(&ctx->dsim_lock);
+ }
+ 
+ static void decon_atomic_disable(struct exynos_drm_crtc *crtc)
+@@ -1080,14 +1120,20 @@ static void decon_atomic_disable(struct exynos_drm_crtc *crtc)
+ 
+ 	spin_lock_irqsave(&ctx->te_lock, flags);
+ 	ctx->te_pending = false;
++	ctx->te_last_ktime = 0;
++	ctx->te_trigger_ktime = 0;
++	ctx->te_reported_ktime = 0;
+ 	spin_unlock_irqrestore(&ctx->te_lock, flags);
+ 	timer_delete_sync(&ctx->te_fallback);
+ 
+ 	/*
+-	 * DSH: DPMS off —— 先让面板停止发光（DCS 0x28），再去关 window。
+-	 * 以前只关 DECON 的扫描，面板仍按最后一帧发光，所以熄屏只省 6mA。
++	 * DSH: DPMS off —— 先在 dsim_lock 下让面板停止发光（DCS 0x28）并封锁
++	 * 后续背光/DCS 写操作，避免与 panel-tear-on 或亮度滑条并发撞上断时钟总线。
+ 	 */
++	mutex_lock(&ctx->dsim_lock);
+ 	dsh_dsim_display(ctx, false);
++	ctx->panel_off = true;
++	mutex_unlock(&ctx->dsim_lock);
+ 
+ 	/*
+ 	 * We need to make sure that all windows are disabled before we
+@@ -1104,10 +1150,73 @@ static void decon_atomic_disable(struct exynos_drm_crtc *crtc)
+ 	if (ctx->i80_if)
+ 		decon_trigger_i80(ctx);
+ 
++	mutex_lock(&ctx->dsim_lock);
+ 	ctx->suspended = true;
++	mutex_unlock(&ctx->dsim_lock);
+ 	pm_runtime_put_sync(ctx->dev);
+ }
+ 
++static bool decon_get_vblank_timestamp(struct exynos_drm_crtc *crtc,
++				       int *max_error,
++				       ktime_t *vblank_time,
++				       bool in_vblank_irq)
++{
++	struct decon_context *ctx = crtc->ctx;
++	unsigned long flags;
++	ktime_t now, t, last;
++	s64 age_us, adv_us;
++	int bias;
++
++	if (!dsh_te_vblank_ts || !ctx->i80_if || !dsh_te_sync || ctx->suspended)
++		return false;
++
++	now = ktime_get();
++	bias = clamp(dsh_te_ts_bias_us, 0, 10000);
++
++	spin_lock_irqsave(&ctx->te_lock, flags);
++	if (!ctx->te_seen) {
++		spin_unlock_irqrestore(&ctx->te_lock, flags);
++		return false;
++	}
++	last = ctx->te_reported_ktime;
++	if (in_vblank_irq) {
++		t = ctx->te_trigger_ktime;
++		if (!t || (last && t <= last))
++			t = ctx->te_last_ktime;
++	} else {
++		t = ctx->te_last_ktime;
++	}
++	if (!t) {
++		spin_unlock_irqrestore(&ctx->te_lock, flags);
++		return false;
++	}
++	t = ktime_sub_us(t, bias);
++	age_us = ktime_us_delta(now, t);
++	if (age_us < 0 || age_us > 30000) {
++		ctx->te_reported_ktime = now;
++		spin_unlock_irqrestore(&ctx->te_lock, flags);
++		return false;
++	}
++	adv_us = last ? ktime_us_delta(t, last) : 20000;
++	if (in_vblank_irq) {
++		if (adv_us < 8500) {
++			ctx->te_reported_ktime = now;
++			spin_unlock_irqrestore(&ctx->te_lock, flags);
++			return false;
++		}
++	} else if (adv_us < 0) {
++		spin_unlock_irqrestore(&ctx->te_lock, flags);
++		return false;
++	}
++	ctx->te_reported_ktime = t;
++	spin_unlock_irqrestore(&ctx->te_lock, flags);
++
++	*vblank_time = t;
++	if (max_error)
++		*max_error = 50000;
++	return true;
++}
++
+ static const struct exynos_drm_crtc_ops decon_crtc_ops = {
+ 	.atomic_enable = decon_atomic_enable,
+ 	.atomic_disable = decon_atomic_disable,
+@@ -1117,6 +1226,7 @@ static const struct exynos_drm_crtc_ops decon_crtc_ops = {
+ 	.update_plane = decon_update_plane,
+ 	.disable_plane = decon_disable_plane,
+ 	.atomic_flush = decon_atomic_flush,
++	.get_vblank_timestamp = decon_get_vblank_timestamp,
+ };
+ 
+ 
+@@ -1146,6 +1256,12 @@ static irqreturn_t decon_irq_handler(int irq, void *dev_id)
+ 		unsigned long flags;
+ 
+ 		spin_lock_irqsave(&ctx->te_lock, flags);
++		if (ctx->te_trigger_ktime) {
++			s64 dt = ktime_us_delta(ktime_get(), ctx->te_trigger_ktime);
++
++			if (dt > 0 && dt < 100000)
++				dsh_te_to_fd_us = (unsigned int)dt;
++		}
+ 		if (ctx->te_pending) {
+ 			u32 tval = readl(ctx->regs + TRIGCON);
+ 
+@@ -1374,12 +1490,13 @@ static int dsh_dsim_dcs_write(struct decon_context *ctx, const u8 *buf, int len)
+  */
+ static int dsh_dcs_send_set(const char *val, const struct kernel_param *kp)
+ {
++	struct decon_context *ctx = dsh_dcs_ctx;
+ 	u8 buf[16];
+ 	int n = 0, ret;
+ 	const char *p = val;
+ 	unsigned int v;
+ 
+-	if (!dsh_dcs_ctx || !dsh_dcs_ctx->dsim_regs)
++	if (!ctx)
+ 		return -ENODEV;
+ 
+ 	while (*p && n < (int)sizeof(buf)) {
+@@ -1395,7 +1512,23 @@ static int dsh_dcs_send_set(const char *val, const struct kernel_param *kp)
+ 	if (!n)
+ 		return -EINVAL;
+ 
+-	ret = dsh_dsim_dcs_write(dsh_dcs_ctx, buf, n);
++	mutex_lock(&ctx->dsim_lock);
++	if (!ctx->dsim_regs) {
++		mutex_unlock(&ctx->dsim_lock);
++		return -ENODEV;
++	}
++	if (ctx->suspended || ctx->panel_off) {
++		bool susp = ctx->suspended;
++		bool poff = ctx->panel_off;
++
++		mutex_unlock(&ctx->dsim_lock);
++		pr_warn_ratelimited(DSH_DISP_TAG " decon: dcs_send rejected while display off (suspended=%d panel_off=%d)\n",
++				    susp, poff);
++		return -EBUSY;
++	}
++	ret = dsh_dsim_dcs_write(ctx, buf, n);
++	mutex_unlock(&ctx->dsim_lock);
++
+ 	pr_info(DSH_DISP_TAG " decon: DCS send %d byte(s) -> %d\n", n, ret);
+ 	return ret;
+ }
+@@ -1473,12 +1606,18 @@ static int dsh_bl_get_brightness(struct backlight_device *bl)
+ static int dsh_bl_update_status(struct backlight_device *bl)
+ {
+ 	struct decon_context *ctx = bl_get_data(bl);
++	int ret;
+ 
+-	/* DPMS off 期间只记住亮度，绝不把面板点亮 */
+-	if (ctx->panel_off)
++	/* DPMS off / DECON 挂起期间只记住亮度，绝不碰 DSIM 寄存器，待唤醒时恢复 */
++	mutex_lock(&ctx->dsim_lock);
++	if (ctx->panel_off || ctx->suspended) {
++		mutex_unlock(&ctx->dsim_lock);
+ 		return 0;
++	}
+ 
+-	return dsh_dsim_set_level(ctx, bl->props.brightness);
++	ret = dsh_dsim_set_level(ctx, bl->props.brightness);
++	mutex_unlock(&ctx->dsim_lock);
++	return ret;
+ }
+ 
+ static const struct backlight_ops dsh_bl_ops = {
+@@ -1547,7 +1686,9 @@ static void dsh_bl_register(struct decon_context *ctx)
+ 	       bl->props.brightness, status);
+ 
+ 	/* 立刻下发一次，确认 DCS 通道是否真的通（看 dmesg 有无失败打印） */
++	mutex_lock(&ctx->dsim_lock);
+ 	dsh_dsim_set_level(ctx, bl->props.brightness);
++	mutex_unlock(&ctx->dsim_lock);
+ }
+ 
+ static void dsh_bl_unregister(struct decon_context *ctx)
+@@ -1557,10 +1698,14 @@ static void dsh_bl_unregister(struct decon_context *ctx)
+ 		ctx->bl_dev = NULL;
+ 	}
+ 
++	mutex_lock(&ctx->dsim_lock);
++	if (dsh_dcs_ctx == ctx)
++		dsh_dcs_ctx = NULL;
+ 	if (ctx->dsim_regs) {
+ 		iounmap(ctx->dsim_regs);
+ 		ctx->dsim_regs = NULL;
+ 	}
++	mutex_unlock(&ctx->dsim_lock);
+ }
+ 
+ static int decon_probe(struct platform_device *pdev)
+@@ -1579,6 +1724,7 @@ static int decon_probe(struct platform_device *pdev)
+ 
+ 	ctx->dev = dev;
+ 	ctx->suspended = true;
++	mutex_init(&ctx->dsim_lock);
+ 	ctx->data = of_device_get_match_data(dev);
+ 
+ 	dsh_decon_find_boot_fb(ctx);

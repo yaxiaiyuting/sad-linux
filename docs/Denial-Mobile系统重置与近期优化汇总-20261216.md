@@ -67,14 +67,35 @@
 
 ---
 
-## 五、Denial 原生亮度滑条支持（待下次重启生效）
+## 五、Denial 原生亮度滑条、息屏防挂死与帧首自动 TE（已实测生效）
 
-- 在内核模块中合入 [`patches/display/0002-g9209-exynos-dpi-connector-dsi-for-backlight.patch`](../patches/display/0002-g9209-exynos-dpi-connector-dsi-for-backlight.patch)，将 `exynosdrm.ko` 内屏连接器标识由 `DPI-1` 改为 `DSI-1`（保持 `0001` 防卡死与 `0002` TE 硬件时间戳 60 FPS 补丁，**0 字节改动 BOOT/DTB**），已部署至 `/lib/modules/7.4.0-rc5-dirty-camera/kernel/drivers/gpu/drm/exynos/exynosdrm.ko`（原模块备份在 `/var/lib/g9209/backups/exynosdrm.ko.bak-te-dpi`）。
-- [`rootfs/denial/outputs.conf`](../rootfs/denial/outputs.conf) 已同时兼容 `DSI-1` 与 `DPI-1`；下次重启手机加载新版 `exynosdrm.ko` 后，Denial 控制面板亮度滑条将自动绑定 `/sys/class/backlight/s6e3hf2`。
+- 在内核模块中合入 [`patches/display/0002-g9209-exynos-dpi-connector-dsi-for-backlight.patch`](../patches/display/0002-g9209-exynos-dpi-connector-dsi-for-backlight.patch) 与 [`patches/display/0003-g9209-decon-dsim-suspend-lock-and-tearon.patch`](../patches/display/0003-g9209-decon-dsim-suspend-lock-and-tearon.patch)（保持 `0001` 防卡死与 `0002` TE 硬件时间戳 60 FPS 补丁，**0 字节改动 BOOT/DTB**），部署至 `/lib/modules/7.4.0-rc5-dirty-camera/kernel/drivers/gpu/drm/exynos/exynosdrm.ko`（原模块备份在 `/var/lib/g9209/backups/exynosdrm.ko.bak-te-dpi`）：
+  1. **原生亮度滑条**：内屏连接器改为 `DSI-1`，实测重启后日志确认 `Denial brightness registered the kernel backlight provider outputs=1`，自动接管 `/sys/class/backlight/s6e3hf2`；[`rootfs/denial/outputs.conf`](../rootfs/denial/outputs.conf) 同时兼容 `DSI-1` 与 `DPI-1`。
+  2. **息屏 DSIM 总线保护**：新增 `dsim_lock` 互斥锁，在 `dsh_bl_update_status()` 与 `dsh_dcs_send_set()` 内同时检查 `ctx->suspended || ctx->panel_off`（息屏期间背光仅记值不写寄存器，`dcs_send` 安全返回 `-EBUSY`），彻底杜绝息屏期并发写 DSIM 导致 AXI 挂死；同步给 [`rootfs/usr-local-bin/panel-tear-on.sh`](../rootfs/usr-local-bin/panel-tear-on.sh) 加上 DPMS=`On` 前置检查。
+  3. **帧首自动 `SET_TEAR_ON (0x35 0x00)`**：`decon_atomic_enable()` 每次亮屏/唤醒时内核自动下发 `0x35 0x00`，开机第 1 帧（`11.047s`）即进入硬件 TE 同步，实测 `te_fallbacks=0`、`te_triggers=frame_done=9/9`、`te_to_fd_us=14813`。
 
 ---
 
-## 六、常用管理命令速查
+## 六、开机首帧与启动耗时优化（实测总启动缩短 51.5%）
+
+| 阶段 / 指标 | 优化前 | 优化后（实测） | 改善 |
+|---|---|---|---|
+| `systemd-analyze time` 总耗时 | `38.184s`（userspace `35.739s`） | **`18.526s`**（userspace `16.053s`） | **-19.7s（-51.5%）** |
+| `graphical.target` 到达 | `31.921s` | **`12.231s`** | **-19.7s（-61.7%）** |
+| `greetd` 启动桌面 | `14.17s` | **`9.21s`** | **-5.0s** |
+| `deniald` 点亮 `DSI-1`（`irq#1`） | `15.60s` | **`11.05s`** | **-4.55s** |
+| 首帧可见桌面画面（`irq#2`） | `21.42s` | **`17.09s`** | **-4.33s** |
+| 硬件 TE `0x35 0x00` 生效 | `36.41s` | **`11.047s`**（第 1 帧前） | **-25.4s** |
+| 实体按键 `gpio-keys rebound` | `17.39s` | **`11.07s`** | **-6.3s** |
+
+具体改动：
+1. **解除 `greetd` / `NetworkManager` 对基带 6.5s 串行等待**：从 `g9209-modem.service` 移除 `Before=NetworkManager.service`，并设 `Nice=5` 与后台 I/O 优先级；[`rootfs/denial/greetd-10-g9209.conf`](../rootfs/denial/greetd-10-g9209.conf) 显式等待 `g9209-cpufreq-schedutil.service`。
+2. **后台化长阻塞服务与消除循环依赖**：`g9209-bt-up.service`（原阻塞 27.1s）与 `g9209-keys-rebind.service`（原阻塞 10.1s，现 `sleep 2`）改为 `Type=simple`；`g9209-no-suspend.service` 改为 `WantedBy=graphical.target`，开机零循环依赖。
+3. **错峰 XDG 自启与修复冷启 SIM 误判**：禁用 Evolution 日历提醒自启，将 `chatty` / `gnome-calls` 延后 8s 启动（[`rootfs/denial/autostart/`](../rootfs/denial/autostart/)），并在 [`tools/g9209-sim-watch.py`](../tools/g9209-sim-watch.py) 中忽略冷启前 8s 无先验 SIM 的空槽 `no-atr-received` 探测，避免开机首帧期重复冷重启 61 MB 基带。
+
+---
+
+## 七、常用管理命令速查
 
 ```bash
 # 查看桌面、显示管理器、连接器与当前缩放
