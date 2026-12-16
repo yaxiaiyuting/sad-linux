@@ -1,0 +1,11 @@
+[Unit]
+Description=G9209 rebind gpio-keys (workaround: IRQs not registered at boot)
+After=g9209-touch-power.service systemd-udev-settle.service
+Wants=systemd-udev-settle.service
+
+[Service]
+Type=simple
+ExecStart=/bin/sh -c 'sleep 2; echo gpio-keys > /sys/bus/platform/drivers/gpio-keys/unbind 2>/dev/null; sleep 1; echo gpio-keys > /sys/bus/platform/drivers/gpio-keys/bind 2>/dev/null; echo "gpio-keys rebound"'
+
+[Install]
+WantedBy=multi-user.target

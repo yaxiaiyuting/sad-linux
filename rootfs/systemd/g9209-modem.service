@@ -1,0 +1,15 @@
+[Unit]
+Description=SM-G9209 MDM9635 Baseband Bring-up & HSIC Companion Daemon
+After=local-fs.target systemd-udev-settle.service
+Before=ModemManager.service
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/bin/python3 /usr/local/bin/g9209-modem-bringup.py --stage full --hard-reset --hold-secs 0
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=90
+
+[Install]
+WantedBy=multi-user.target

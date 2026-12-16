@@ -1,0 +1,13 @@
+[Unit]
+Description=G9209 ensure hci0 is UP and discoverable
+After=g9209-bluetooth.service bluetooth.service
+Wants=g9209-bluetooth.service
+Requires=bluetooth.service
+
+[Service]
+Type=simple
+Nice=10
+ExecStart=/bin/sh -c 'sleep 6; hciconfig hci0 up 2>/dev/null; sleep 1; bluetoothctl --timeout 5 power on 2>/dev/null; bluetoothctl --timeout 5 discoverable on 2>/dev/null; bluetoothctl --timeout 5 pairable on 2>/dev/null; true'
+
+[Install]
+WantedBy=multi-user.target

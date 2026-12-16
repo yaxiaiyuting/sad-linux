@@ -1,0 +1,9 @@
+[Unit]
+Description=G9209 disable all suspend/idle paths (mainline suspend broken)
+After=graphical.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/g9209-no-suspend.sh
+RemainAfterExit=yes
+[Install]
+WantedBy=graphical.target

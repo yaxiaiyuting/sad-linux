@@ -1,0 +1,17 @@
+[Unit]
+Description=G9209 panel SET_TEAR_ON (0x35) after boot
+After=display-manager.service graphical.target
+Wants=display-manager.service
+# 模块可能比 gdm 晚就绪，重试几次
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/panel-tear-on.sh
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical.target

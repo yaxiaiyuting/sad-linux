@@ -121,9 +121,37 @@ if [[ -x "$REPO_ROOT/rootfs/power/g9209-thermal-guard" && -f "$REPO_ROOT/rootfs/
   install -m 644 "$REPO_ROOT/rootfs/power/g9209-thermal-guard.service" /etc/systemd/system/g9209-thermal-guard.service
   mkdir -p /etc/systemd/system/g9209-bluetooth.service.d /etc/systemd/system/g9209-modem.service.d
   printf '[Service]\nTimeoutStopSec=5s\n' > /etc/systemd/system/g9209-bluetooth.service.d/10-fast-stop.conf
-  printf '[Service]\nTimeoutStopSec=8s\n' > /etc/systemd/system/g9209-modem.service.d/10-fast-stop.conf
+  if [[ -f "$REPO_ROOT/rootfs/systemd/g9209-modem.service.d/10-fast-stop.conf" ]]; then
+    install -m 644 "$REPO_ROOT/rootfs/systemd/g9209-modem.service.d/10-fast-stop.conf" /etc/systemd/system/g9209-modem.service.d/10-fast-stop.conf
+  else
+    printf '[Service]\nTimeoutStopSec=8s\n' > /etc/systemd/system/g9209-modem.service.d/10-fast-stop.conf
+  fi
   systemctl daemon-reload
   systemctl enable --now g9209-thermal-guard.service || true
+fi
+
+# 同步安装手机端抓回的开机/息屏优化 unit（与设备实际生效一致）：
+# g9209-modem.service（不再 Before=NetworkManager）、no-suspend、bt-up、keys-rebind、
+# cpufreq-schedutil、panel-tear-on，以及 modem drop-in（TimeoutStopSec=8s + Nice/IO 优先级）
+if [[ -d "$REPO_ROOT/rootfs/systemd" ]]; then
+  for u in g9209-modem.service g9209-no-suspend.service g9209-bt-up.service \
+           g9209-keys-rebind.service g9209-cpufreq-schedutil.service panel-tear-on.service; do
+    [[ -f "$REPO_ROOT/rootfs/systemd/$u" ]] && install -m 644 "$REPO_ROOT/rootfs/systemd/$u" "/etc/systemd/system/$u"
+  done
+  mkdir -p /etc/systemd/system/g9209-modem.service.d
+  [[ -f "$REPO_ROOT/rootfs/systemd/g9209-modem.service.d/10-fast-stop.conf" ]] && \
+    install -m 644 "$REPO_ROOT/rootfs/systemd/g9209-modem.service.d/10-fast-stop.conf" /etc/systemd/system/g9209-modem.service.d/10-fast-stop.conf
+  systemctl daemon-reload
+  for u in g9209-modem.service g9209-cpufreq-schedutil.service g9209-no-suspend.service \
+           g9209-bt-up.service g9209-keys-rebind.service panel-tear-on.service; do
+    systemctl enable "$u" >/dev/null 2>&1 || true
+  done
+fi
+
+# XDG 自启错峰（Evolution alarm 禁用；Chatty/Calls daemon 延后 8s）——与 rootfs/denial/autostart 一致
+if [[ -d "$REPO_ROOT/rootfs/denial/autostart" ]]; then
+  mkdir -p /root/.config/autostart
+  install -m 644 "$REPO_ROOT/rootfs/denial/autostart/"*.desktop /root/.config/autostart/
 fi
 
 # 若已部署 G9209 基带/VoLTE 栈，同步安装 org.dmail 桥接（接通 Denial 控制面板移动数据/飞行模式/信号/4G 图标）
