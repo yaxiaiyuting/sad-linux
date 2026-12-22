@@ -17,6 +17,7 @@
  */
 
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/gpio.h>
@@ -27,12 +28,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
+#ifndef EFS_RAM_DIR
 #define EFS_RAM_DIR "/run/g9209-modem/efs-sync"
+#endif
 
 #define SAHARA_HELLO_ID        1
 #define SAHARA_HELLO_RESP_ID   2
@@ -389,44 +393,148 @@ static int submit_ep(int usb_fd, struct async_ep *a)
 	return ioctl(usb_fd, USBDEVFS_SUBMITURB, &a->urb);
 }
 
+static int read_file(const char *path, char *buf, size_t sz)
+{
+	FILE *fp = fopen(path, "r");
+
+	if (!fp)
+		return -1;
+	if (!fgets(buf, sz, fp)) {
+		fclose(fp);
+		return -1;
+	}
+	fclose(fp);
+	return 0;
+}
+
+static void chomp(char *s)
+{
+	size_t n = strlen(s);
+
+	while (n && (s[n - 1] == '\n' || s[n - 1] == '\r' ||
+		     s[n - 1] == ' ' || s[n - 1] == '\t'))
+		s[--n] = 0;
+}
+
+static int find_usb_dev(const char *vid, const char *pid, char *out,
+			size_t outsz)
+{
+	DIR *d = opendir("/sys/bus/usb/devices");
+	struct dirent *e;
+
+	if (!d)
+		return -1;
+	while ((e = readdir(d))) {
+		char p[256], buf[64];
+		int bus, dev;
+
+		if (e->d_name[0] == '.')
+			continue;
+		snprintf(p, sizeof(p), "/sys/bus/usb/devices/%s/idVendor",
+			 e->d_name);
+		if (read_file(p, buf, sizeof(buf)) < 0)
+			continue;
+		chomp(buf);
+		if (strcasecmp(buf, vid))
+			continue;
+		snprintf(p, sizeof(p), "/sys/bus/usb/devices/%s/idProduct",
+			 e->d_name);
+		if (read_file(p, buf, sizeof(buf)) < 0)
+			continue;
+		chomp(buf);
+		if (strcasecmp(buf, pid))
+			continue;
+		snprintf(p, sizeof(p), "/sys/bus/usb/devices/%s/busnum",
+			 e->d_name);
+		if (read_file(p, buf, sizeof(buf)) < 0)
+			continue;
+		bus = atoi(buf);
+		snprintf(p, sizeof(p), "/sys/bus/usb/devices/%s/devnum",
+			 e->d_name);
+		if (read_file(p, buf, sizeof(buf)) < 0)
+			continue;
+		dev = atoi(buf);
+		snprintf(out, outsz, "/dev/bus/usb/%03d/%03d", bus, dev);
+		closedir(d);
+		return 0;
+	}
+	closedir(d);
+	return -1;
+}
+
+static int open_usb_device(const char *path, int *usb_fd_out)
+{
+	const int ifcs[] = { 3, 5, 6, 7 };
+	int fd, rc = 0;
+
+	fd = open(path, O_RDWR | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	for (size_t i = 0; i < sizeof(ifcs) / sizeof(ifcs[0]); i++) {
+		struct usbdevfs_ioctl ui = {
+			.ifno = ifcs[i],
+			.ioctl_code = USBDEVFS_DISCONNECT,
+			.data = NULL,
+		};
+		int ifc_num = ifcs[i];
+
+		ioctl(fd, USBDEVFS_IOCTL, &ui);
+		if (ioctl(fd, USBDEVFS_CLAIMINTERFACE, &ifc_num) < 0) {
+			fprintf(stderr, "WARN: claim ifc %d failed: %s\n",
+				ifc_num, strerror(errno));
+			rc = -1;
+		}
+	}
+	if (rc) {
+		close(fd);
+		return -1;
+	}
+	*usb_fd_out = fd;
+	return 0;
+}
+
+static int arm_urbs(int usb_fd, struct async_ep *eps)
+{
+	for (int i = 0; i < 4; i++) {
+		if (submit_ep(usb_fd, &eps[i]) < 0)
+			return -1;
+	}
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
+	char usbfs_path[128];
+	const char *st_chip, *ef_chip;
+	uint32_t st_off, ef_off;
+	int usb_fd = -1, st_fd, ef_fd;
+	unsigned int ipc_cnt = 0, efs_cnt = 0;
+	uint8_t encap_buf[4096];
+	char msg[512];
+	struct timespec t_start;
+	int exit_code = 0;
+
 	if (argc < 6) {
 		fprintf(stderr,
 			"Usage: %s <usbfs_909e> <status_chip> <status_off> <errfatal_chip> <errfatal_off>\n",
 			argv[0]);
 		return 1;
 	}
-
-	const char *usbfs_path = argv[1];
-	const char *st_chip = argv[2];
-	uint32_t st_off = (uint32_t)atoi(argv[3]);
-	const char *ef_chip = argv[4];
-	uint32_t ef_off = (uint32_t)atoi(argv[5]);
+	snprintf(usbfs_path, sizeof(usbfs_path), "%s", argv[1]);
+	st_chip = argv[2];
+	st_off = (uint32_t)atoi(argv[3]);
+	ef_chip = argv[4];
+	ef_off = (uint32_t)atoi(argv[5]);
 
 	signal(SIGINT, on_sig);
 	signal(SIGTERM, on_sig);
 
-	int usb_fd = open(usbfs_path, O_RDWR | O_CLOEXEC);
-	if (usb_fd < 0) {
-		fprintf(stderr, "open(%s) failed: %s\n", usbfs_path, strerror(errno));
-		return 1;
-	}
-
-	const int ifcs[] = { 3, 5, 6, 7 };
-	for (size_t i = 0; i < sizeof(ifcs) / sizeof(ifcs[0]); i++) {
-		struct usbdevfs_ioctl ui = { .ifno = ifcs[i], .ioctl_code = USBDEVFS_DISCONNECT, .data = NULL };
-		int ifc_num = ifcs[i];
-		ioctl(usb_fd, USBDEVFS_IOCTL, &ui);
-		if (ioctl(usb_fd, USBDEVFS_CLAIMINTERFACE, &ifc_num) < 0) {
-			fprintf(stderr, "WARN: claim ifc %d failed: %s\n", ifc_num, strerror(errno));
-		}
-	}
-
-	int st_fd = open_gpio_irq(st_chip, st_off, GPIO_V2_LINE_FLAG_EDGE_FALLING, "mdm-status-irq");
-	int ef_fd = open_gpio_irq(ef_chip, ef_off, GPIO_V2_LINE_FLAG_EDGE_RISING, "mdm-errfatal-irq");
+	st_fd = open_gpio_irq(st_chip, st_off, GPIO_V2_LINE_FLAG_EDGE_FALLING,
+			      "mdm-status-irq");
+	ef_fd = open_gpio_irq(ef_chip, ef_off, GPIO_V2_LINE_FLAG_EDGE_RISING,
+			      "mdm-errfatal-irq");
 	if (st_fd < 0 || ef_fd < 0) {
-		close(usb_fd);
+		fprintf(stderr, "open GPIO irqs failed\n");
 		return 1;
 	}
 
@@ -438,39 +546,85 @@ int main(int argc, char **argv)
 	};
 	for (int i = 0; i < 4; i++) {
 		eps[i].buf = malloc(eps[i].buf_len);
-		if (!eps[i].buf || submit_ep(usb_fd, &eps[i]) < 0) {
-			fprintf(stderr, "submit_ep ifc=%u ep=0x%02x failed: %s\n",
-				eps[i].ifc, eps[i].ep, strerror(errno));
+		if (!eps[i].buf) {
+			fprintf(stderr, "malloc ep buffer failed\n");
+			close(st_fd);
+			close(ef_fd);
 			return 1;
 		}
 	}
 
-	unsigned int ipc_cnt = 0, efs_cnt = 0;
-	uint8_t encap_buf[4096];
-	char msg[512];
-	struct timespec t_start;
-	clock_gettime(CLOCK_MONOTONIC, &t_start);
+	/*
+	 * The usbfs node may appear a little after the sysfs device entry.
+	 * Wait for it (and, after a HSIC/USB re-enumeration with AP PHY
+	 * power-cycling, wait for the modem to present 05c6:909e again).
+	 */
+	for (int i = 0; i < 100; i++) {
+		if (open_usb_device(usbfs_path, &usb_fd) == 0) {
+			if (arm_urbs(usb_fd, eps) == 0)
+				break;
+			close(usb_fd);
+			usb_fd = -1;
+		}
+		usleep(100000);
+	}
+	if (usb_fd < 0) {
+		fprintf(stderr, "open/arm %s failed after waiting\n", usbfs_path);
+		close(st_fd);
+		close(ef_fd);
+		return 1;
+	}
 
+	clock_gettime(CLOCK_MONOTONIC, &t_start);
 	snprintf(msg, sizeof(msg),
 		 "Event-driven companion active on %s (async URBs ifc 3/5/6/7 + GPIO v2 IRQ)",
 		 usbfs_path);
 	log_ts(msg);
 
-	/* Immediate sanity check after arming IRQs */
 	if (read_gpio_val(st_fd) == 0 || read_gpio_val(ef_fd) == 1) {
 		log_ts("FATAL: Modem already in error state on startup!");
-		return 2;
+		exit_code = 2;
+		goto out;
 	}
 
-	int exit_code = 0;
 	while (!g_stop) {
 		struct pollfd pfds[3] = {
 			{ .fd = usb_fd, .events = POLLOUT },
 			{ .fd = st_fd,  .events = POLLIN },
 			{ .fd = ef_fd,  .events = POLLIN },
 		};
-		/* Zero-CPU sleep: wakes ONLY on USB URB completion, GPIO fault IRQ, or 5-min heartbeat */
-		int rc = poll(pfds, 3, 300000);
+		int rc, usb_lost = 0;
+
+		if (usb_fd < 0) {
+			/* Reconnect after HSIC/USB re-enumeration, keeping the modem alive. */
+			log_ts("USB device disconnected; waiting for 05c6:909e re-enumeration");
+			while (!g_stop) {
+				if (read_gpio_val(st_fd) == 0 ||
+				    read_gpio_val(ef_fd) == 1) {
+					log_ts("FATAL: Modem error during USB reconnect");
+					exit_code = 2;
+					break;
+				}
+				if (find_usb_dev("05c6", "909e", usbfs_path,
+						 sizeof(usbfs_path)) == 0 &&
+				    open_usb_device(usbfs_path, &usb_fd) == 0) {
+					if (arm_urbs(usb_fd, eps) == 0) {
+						log_ts("USB re-enumerated; companion resumed");
+						clock_gettime(CLOCK_MONOTONIC, &t_start);
+						break;
+					}
+					close(usb_fd);
+					usb_fd = -1;
+				}
+				usleep(200000);
+			}
+			if (exit_code)
+				break;
+			continue;
+		}
+
+		/* Zero-CPU sleep: USB URB/GPIO event or 5-min heartbeat. */
+		rc = poll(pfds, 3, 300000);
 		if (rc < 0) {
 			if (errno == EINTR)
 				continue;
@@ -518,23 +672,19 @@ int main(int argc, char **argv)
 				break;
 			}
 		}
-		if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
-			log_ts("FATAL: USB device disconnected (POLLERR/POLLHUP)");
-			exit_code = 2;
-			break;
-		}
-		if (pfds[0].revents & POLLOUT) {
+		if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
+			usb_lost = 1;
+		else if (pfds[0].revents & POLLOUT) {
 			struct usbdevfs_urb *reaped = NULL;
 			while (ioctl(usb_fd, USBDEVFS_REAPURBNDELAY, &reaped) == 0 && reaped) {
 				struct async_ep *a = (struct async_ep *)reaped->usercontext;
 				if (reaped->status == -ENODEV || reaped->status == -ESHUTDOWN ||
 				    reaped->status == -EPROTO) {
 					snprintf(msg, sizeof(msg),
-						 "FATAL: USB URB lost on ifc=%u (status=%d)",
+						 "USB URB lost on ifc=%u (status=%d); reconnecting",
 						 a->ifc, reaped->status);
 					log_ts(msg);
-					exit_code = 2;
-					g_stop = 1;
+					usb_lost = 1;
 					break;
 				}
 				if (reaped->status == 0 && reaped->actual_length > 0) {
@@ -553,23 +703,32 @@ int main(int argc, char **argv)
 				}
 				if (!g_stop && submit_ep(usb_fd, a) < 0) {
 					snprintf(msg, sizeof(msg),
-						 "FATAL: resubmit ifc=%u failed: %s",
+						 "resubmit ifc=%u failed: %s; reconnecting",
 						 a->ifc, strerror(errno));
 					log_ts(msg);
-					exit_code = 2;
-					g_stop = 1;
+					usb_lost = 1;
 					break;
 				}
 			}
 		}
+		if (usb_lost) {
+			log_ts("USB device disconnected; reconnecting");
+			for (int i = 0; i < 4; i++)
+				ioctl(usb_fd, USBDEVFS_DISCARDURB, &eps[i].urb);
+			close(usb_fd);
+			usb_fd = -1;
+		}
 	}
 
+out:
 	for (int i = 0; i < 4; i++) {
-		ioctl(usb_fd, USBDEVFS_DISCARDURB, &eps[i].urb);
+		if (usb_fd >= 0)
+			ioctl(usb_fd, USBDEVFS_DISCARDURB, &eps[i].urb);
 		free(eps[i].buf);
 	}
+	if (usb_fd >= 0)
+		close(usb_fd);
 	close(st_fd);
 	close(ef_fd);
-	close(usb_fd);
 	return exit_code;
 }
