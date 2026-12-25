@@ -31,7 +31,9 @@
 
 #define SAHARA_BIN_DEFAULT    "/data/local/tmp/modem/g9209-sahara"
 #define COMPANION_BIN_DEFAULT "/data/local/tmp/modem/g9209-hsic-companion"
-#define FW_DIR_DEFAULT        "/data/local/tmp/modem-fw"
+#define FW_DIR_DEFAULT        "/mnt/radio/image"
+#define FW_DIR_FALLBACK       "/vendor/firmware/mdm9635qmi"
+#define BRINGUP_LOG_PATH      "/run/g9209-modem/bringup.log"
 
 #define EHCI_DEV  "15510000.usb"
 #define EHCI_DRV  "/sys/bus/platform/drivers/exynos-ehci"
@@ -75,22 +77,58 @@ struct chip_map {
 static struct chip_map chips[64];
 static int nchips;
 static int out_fd[NOUT];
+static int kmsg_fd = -1;
+static int log_fd = -1;
+
+static void log_open(void)
+{
+	struct stat st;
+
+	if (kmsg_fd < 0)
+		kmsg_fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+	if (log_fd < 0) {
+		int flags = O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC;
+		if (stat(BRINGUP_LOG_PATH, &st) == 0 && st.st_size > 262144)
+			flags = O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC;
+		log_fd = open(BRINGUP_LOG_PATH, flags, 0644);
+	}
+}
 
 static void logmsg(const char *fmt, ...)
 {
 	time_t now = time(NULL);
 	struct tm tm;
 	char ts[32];
+	char msg[1024];
+	char line[1120];
 	va_list ap;
+	int n;
 
 	localtime_r(&now, &tm);
 	strftime(ts, sizeof(ts), "%H:%M:%S", &tm);
-	fprintf(stderr, "[%s] ", ts);
 	va_start(ap, fmt);
-	vfprintf(stderr, fmt, ap);
+	vsnprintf(msg, sizeof(msg), fmt, ap);
 	va_end(ap);
-	fprintf(stderr, "\n");
-	fflush(stderr);
+
+	n = snprintf(line, sizeof(line), "[%s] %s\n", ts, msg);
+	if (n > 0) {
+		size_t wlen = (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1;
+		fwrite(line, 1, wlen, stderr);
+		fflush(stderr);
+		if (log_fd >= 0) {
+			ssize_t wr = write(log_fd, line, wlen);
+			(void)wr;
+		}
+	}
+	if (kmsg_fd >= 0) {
+		char kline[1152];
+		int kn = snprintf(kline, sizeof(kline), "<6>mdm9635-bringup: %s\n", msg);
+		if (kn > 0) {
+			size_t kwlen = (size_t)kn < sizeof(kline) ? (size_t)kn : sizeof(kline) - 1;
+			ssize_t wr = write(kmsg_fd, kline, kwlen);
+			(void)wr;
+		}
+	}
 }
 
 static void msleep(int ms)
@@ -365,15 +403,40 @@ static int find_usb_dev(const char *vid, const char *pid, char *out, size_t outs
 
 static int run_cmd(char *const argv[])
 {
-	pid_t pid = fork();
+	int pfd[2];
+	pid_t pid;
 	int st;
+	FILE *fp;
+	char line[1024];
 
-	if (pid < 0)
+	if (pipe(pfd) < 0)
 		return -1;
+	pid = fork();
+	if (pid < 0) {
+		close(pfd[0]);
+		close(pfd[1]);
+		return -1;
+	}
 	if (pid == 0) {
+		close(pfd[0]);
+		if (dup2(pfd[1], STDOUT_FILENO) < 0 || dup2(pfd[1], STDERR_FILENO) < 0)
+			_exit(127);
+		close(pfd[1]);
 		execv(argv[0], argv);
 		fprintf(stderr, "exec %s: %s\n", argv[0], strerror(errno));
 		_exit(127);
+	}
+	close(pfd[1]);
+	fp = fdopen(pfd[0], "r");
+	if (fp) {
+		while (fgets(line, sizeof(line), fp)) {
+			chomp(line);
+			if (line[0])
+				logmsg("child: %s", line);
+		}
+		fclose(fp);
+	} else {
+		close(pfd[0]);
 	}
 	if (waitpid(pid, &st, 0) < 0)
 		return -1;
@@ -382,13 +445,38 @@ static int run_cmd(char *const argv[])
 	return -2;
 }
 
+static int check_fw_dir(const char *dir, const char **missing_out)
+{
+	static const char *const req[] = {
+		"sbl1.mbn", "tz.mbn", "sdi.mbn", "rpm.mbn",
+		"mba.mbn", "qdsp6sw.mbn", "dsp2.mbn", "apps.mbn", "acdb.mbn"
+	};
+	char path[256];
+	int i;
+
+	if (!dir || !dir[0])
+		return 0;
+	for (i = 0; i < (int)(sizeof(req) / sizeof(req[0])); i++) {
+		snprintf(path, sizeof(path), "%s/%s", dir, req[i]);
+		if (!file_exists(path)) {
+			if (missing_out)
+				*missing_out = req[i];
+			return 0;
+		}
+	}
+	return 1;
+}
+
 int main(int argc, char **argv)
 {
 	const char *stage = "full";
 	const char *fw_dir = FW_DIR_DEFAULT;
+	const char *fw_fallback = FW_DIR_FALLBACK;
 	const char *sahara = SAHARA_BIN_DEFAULT;
 	const char *companion = COMPANION_BIN_DEFAULT;
+	const char *missing = NULL;
 	int hard_reset = 0;
+	int fw_dir_explicit = 0;
 	int i, pblrdy, st, ef;
 	char usbfs[128], usbfs909e[128], path[256];
 	int rc;
@@ -396,8 +484,11 @@ int main(int argc, char **argv)
 	for (i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--stage") && i + 1 < argc)
 			stage = argv[++i];
-		else if (!strcmp(argv[i], "--fw-dir") && i + 1 < argc)
+		else if (!strcmp(argv[i], "--fw-dir") && i + 1 < argc) {
 			fw_dir = argv[++i];
+			fw_dir_explicit = 1;
+		} else if (!strcmp(argv[i], "--fallback-fw-dir") && i + 1 < argc)
+			fw_fallback = argv[++i];
 		else if (!strcmp(argv[i], "--sahara") && i + 1 < argc)
 			sahara = argv[++i];
 		else if (!strcmp(argv[i], "--companion") && i + 1 < argc)
@@ -405,12 +496,16 @@ int main(int argc, char **argv)
 		else if (!strcmp(argv[i], "--hard-reset"))
 			hard_reset = 1;
 		else if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
-			printf("usage: %s [--stage status|poweron|sahara|runtime|full] [--hard-reset] [--fw-dir DIR] [--sahara BIN] [--companion BIN]\n", argv[0]);
+			printf("usage: %s [--stage status|poweron|sahara|runtime|full] [--hard-reset] [--fw-dir DIR] [--fallback-fw-dir DIR] [--sahara BIN] [--companion BIN]\n", argv[0]);
 			return 0;
 		}
 	}
 	for (i = 0; i < NOUT; i++)
 		out_fd[i] = -1;
+
+	mkdir("/run/g9209-modem", 0755);
+	log_open();
+	logmsg("=== g9209-modem-bringup starting (stage=%s hard_reset=%d) ===", stage, hard_reset);
 
 	detect_chips();
 	logmsg("GPIO banks found: %d (%s -> %s)", nchips,
@@ -437,17 +532,22 @@ int main(int argc, char **argv)
 	mkdir("/data/local/tmp/modem", 0755);
 	mkdir("/data/local/tmp/modem/efs-sync", 0755);
 
-	/* Check firmware files */
-	{
-		const char *req[] = { "sbl1.mbn", "tz.mbn", "sdi.mbn", "rpm.mbn",
-				      "mba.mbn", "qdsp6sw.mbn", "dsp2.mbn", "apps.mbn", "acdb.mbn" };
-		for (i = 0; i < (int)(sizeof(req) / sizeof(req[0])); i++) {
-			snprintf(path, sizeof(path), "%s/%s", fw_dir, req[i]);
-			if (!file_exists(path)) {
-				logmsg("ERROR: firmware missing: %s", path);
-				return 1;
-			}
-		}
+	/* Resolve firmware directory (primary -> fallback) */
+	if (check_fw_dir(fw_dir, &missing)) {
+		logmsg("Using firmware dir: %s", fw_dir);
+	} else if (fw_fallback && fw_fallback[0] && strcmp(fw_dir, fw_fallback) != 0 &&
+		   check_fw_dir(fw_fallback, &missing)) {
+		logmsg("WARN: firmware dir %s incomplete/missing (%s); falling back to %s",
+		       fw_dir, missing ? missing : "?", fw_fallback);
+		fw_dir = fw_fallback;
+	} else if (!fw_dir_explicit && check_fw_dir(FW_DIR_FALLBACK, &missing)) {
+		fw_dir = FW_DIR_FALLBACK;
+		logmsg("Using fallback firmware dir: %s", fw_dir);
+	} else {
+		logmsg("ERROR: firmware missing in %s (missing %s) and fallback %s",
+		       fw_dir, missing ? missing : "?",
+		       (fw_fallback && fw_fallback[0]) ? fw_fallback : "(none)");
+		return 1;
 	}
 
 	if (strcmp(stage, "runtime") != 0) {

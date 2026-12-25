@@ -1894,6 +1894,9 @@ int main(int argc, char **argv)
 {
 	const char *usbfs = NULL;
 
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	setvbuf(stderr, NULL, _IONBF, 0);
+
 	if (probe_pick_verb(argc, argv))
 		return probe_dispatch(argc, argv, probe_pick_verb(argc, argv));
 
@@ -1950,9 +1953,16 @@ int main(int argc, char **argv)
 		if (n < 0) {
 			if (errno == ETIMEDOUT) {
 				idle_timeouts++;
-				if (images_done > 0 && idle_timeouts >= 3) {
+				if (images_done >= 8 && idle_timeouts >= 3) {
 					printf("[sahara] idle after %u images done -> exit 0\n", images_done);
 					exit_code = 0;
+					break;
+				}
+				if (images_done > 0 && idle_timeouts >= 3) {
+					fprintf(stderr,
+						"[sahara] STALL/AUTH FAILURE: idle after only %u images done (<8) -> exit 1\n",
+						images_done);
+					exit_code = 1;
 					break;
 				}
 				if (idle_timeouts >= 15) {
@@ -2131,6 +2141,10 @@ int main(int argc, char **argv)
 	}
 
 done:
+	if (exit_code != 0)
+		fprintf(stderr, "[sahara] FAILED exit_code=%d images_done=%u bytes=%llu elapsed=%llums\n",
+			exit_code, images_done, (unsigned long long)total_bytes,
+			(unsigned long long)(now_ms() - t0));
 	for (size_t i = 0; i < n_patches; i++)
 		printf("[sahara] patch %s @0x%llx: %lu chunk(s) rewritten in flight\n",
 		       patches[i].name, (unsigned long long)patches[i].off, patches[i].hits);
