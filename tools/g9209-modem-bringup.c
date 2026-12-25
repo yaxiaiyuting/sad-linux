@@ -304,6 +304,16 @@ static int gpio_set_named(const char *name, int value)
 	return i < 0 ? -1 : gpio_set(i, value);
 }
 
+static void gpio_release_named(const char *name)
+{
+	int i = gpio_out_idx(name);
+
+	if (i >= 0 && out_fd[i] >= 0) {
+		close(out_fd[i]);
+		out_fd[i] = -1;
+	}
+}
+
 static int gpio_get_idx(int idx)
 {
 	struct gpio_v2_line_values vals;
@@ -585,6 +595,8 @@ int main(int argc, char **argv)
 	msleep(200);
 
 	logmsg("Binding HSIC EHCI (%s)...", EHCI_DEV);
+	/* Release AP2MDM_HOSTRDY so ehci-exynos can acquire host-ready-gpios */
+	gpio_release_named("AP2MDM_HOSTRDY");
 	write_file(EHCI_DRV "/bind", EHCI_DEV);
 	usbfs[0] = 0;
 	for (i = 0; i < 60; i++) {
@@ -626,6 +638,8 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	logmsg("MDM2AP_STATUS=1, enabling PCIe0 and binding...");
+	/* Release MHI_DEVICE_WAKE so mhi_pci_generic can acquire device-wake-gpios */
+	gpio_release_named("MHI_DEVICE_WAKE");
 	write_file(PCIE0_PARAM, "1\n");
 	write_file(PCIE_DRV "/bind", PCIE0_DEV);
 
@@ -635,11 +649,13 @@ int main(int argc, char **argv)
 		write_file(EHCI_DRV "/unbind", EHCI_DEV);
 		msleep(10);
 	}
+	/* Set and release AP2MDM_HOSTRDY before bind so ehci-exynos acquires it HIGH */
+	gpio_set_named("AP2MDM_HOSTRDY", 1);
+	gpio_release_named("AP2MDM_HOSTRDY");
 	write_file(EHCI_DRV "/bind", EHCI_DEV);
 	gpio_set_named("AP2MDM_HSIC_READY", 0);
 	msleep(15);
 	gpio_set_named("AP2MDM_HSIC_READY", 1);
-	gpio_set_named("AP2MDM_HOSTRDY", 1);
 
 	usbfs909e[0] = 0;
 	for (i = 0; i < 100; i++) {
@@ -715,11 +731,12 @@ int main(int argc, char **argv)
 					       missing, rearmed + 1);
 					write_file(EHCI_DRV "/unbind", EHCI_DEV);
 					msleep(10);
+					gpio_set_named("AP2MDM_HOSTRDY", 1);
+					gpio_release_named("AP2MDM_HOSTRDY");
 					write_file(EHCI_DRV "/bind", EHCI_DEV);
 					gpio_set_named("AP2MDM_HSIC_READY", 0);
 					msleep(15);
 					gpio_set_named("AP2MDM_HSIC_READY", 1);
-					gpio_set_named("AP2MDM_HOSTRDY", 1);
 					missing = 0;
 					rearmed++;
 					msleep(1500);
