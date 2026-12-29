@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/gpio.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -34,6 +35,11 @@
 #define FW_DIR_DEFAULT        "/mnt/radio/image"
 #define FW_DIR_FALLBACK       "/vendor/firmware/mdm9635qmi"
 #define BRINGUP_LOG_PATH      "/run/g9209-modem/bringup.log"
+#define WAKELOCK_PATH         "/sys/power/wake_lock"
+#define WAKEUNLOCK_PATH       "/sys/power/wake_unlock"
+#define WAKELOCK_BRINGUP      "mdm9635_bringup"
+#define WAKELOCK_RESTART      "mdm9635_restart"
+#define WAKELOCK_RESTART_MS   15000ULL
 
 #define EHCI_DEV  "15510000.usb"
 #define EHCI_DRV  "/sys/bus/platform/drivers/exynos-ehci"
@@ -79,6 +85,7 @@ static int nchips;
 static int out_fd[NOUT];
 static int kmsg_fd = -1;
 static int log_fd = -1;
+static volatile sig_atomic_t wl_held = 0;
 
 static void log_open(void)
 {
@@ -173,6 +180,83 @@ static int file_exists(const char *path)
 	struct stat st;
 
 	return stat(path, &st) == 0;
+}
+
+static int wakelock_acquire(const char *name)
+{
+	int rc = write_file(WAKELOCK_PATH, name);
+
+	if (rc == 0) {
+		if (!strcmp(name, WAKELOCK_BRINGUP))
+			wl_held = 1;
+		logmsg("wakelock acquired: %s", name);
+	} else {
+		logmsg("WARN: failed to acquire wakelock %s", name);
+	}
+	return rc;
+}
+
+static int wakelock_release(const char *name)
+{
+	int rc = write_file(WAKEUNLOCK_PATH, name);
+
+	if (!strcmp(name, WAKELOCK_BRINGUP))
+		wl_held = 0;
+	if (rc == 0)
+		logmsg("wakelock released: %s", name);
+	else
+		logmsg("WARN: failed to release wakelock %s", name);
+	return rc;
+}
+
+static int wakelock_timed(const char *name, unsigned long long ms)
+{
+	char buf[128];
+	unsigned long long ns = ms * 1000000ULL;
+	int n, rc;
+
+	n = snprintf(buf, sizeof(buf), "%s %llu", name, ns);
+	if (n < 0 || (size_t)n >= sizeof(buf))
+		return -1;
+	rc = write_file(WAKELOCK_PATH, buf);
+	if (rc == 0)
+		logmsg("wakelock acquired (timed %llums): %s", ms, name);
+	else
+		logmsg("WARN: failed to acquire timed wakelock %s (%llums)", name, ms);
+	return rc;
+}
+
+static void release_and_arm_restart(void)
+{
+	wakelock_release(WAKELOCK_BRINGUP);
+	wakelock_timed(WAKELOCK_RESTART, WAKELOCK_RESTART_MS);
+}
+
+static void wakelock_atexit(void)
+{
+	if (wl_held) {
+		wl_held = 0;
+		if (write_file(WAKEUNLOCK_PATH, WAKELOCK_BRINGUP) == 0)
+			logmsg("wakelock released on exit: %s", WAKELOCK_BRINGUP);
+		else
+			logmsg("WARN: failed to release wakelock on exit: %s",
+			       WAKELOCK_BRINGUP);
+	}
+}
+
+static void wakelock_sig_handler(int sig)
+{
+	if (wl_held) {
+		int fd = open(WAKEUNLOCK_PATH, O_WRONLY | O_CLOEXEC);
+		if (fd >= 0) {
+			ssize_t wr = write(fd, WAKELOCK_BRINGUP,
+					   sizeof(WAKELOCK_BRINGUP) - 1);
+			(void)wr;
+			close(fd);
+		}
+		wl_held = 0;
+	}
+	_exit(128 + sig);
 }
 
 static void detect_chips(void)
@@ -515,6 +599,15 @@ int main(int argc, char **argv)
 
 	mkdir("/run/g9209-modem", 0755);
 	log_open();
+	atexit(wakelock_atexit);
+	{
+		struct sigaction sa;
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_handler = wakelock_sig_handler;
+		sigemptyset(&sa.sa_mask);
+		sigaction(SIGTERM, &sa, NULL);
+		sigaction(SIGINT, &sa, NULL);
+	}
 	logmsg("=== g9209-modem-bringup starting (stage=%s hard_reset=%d) ===", stage, hard_reset);
 
 	detect_chips();
@@ -559,6 +652,13 @@ int main(int argc, char **argv)
 		       (fw_fallback && fw_fallback[0]) ? fw_fallback : "(none)");
 		return 1;
 	}
+
+	/*
+	 * Hold a kernel wakelock across Stage 1-4 bring-up (cold boot, Sahara
+	 * upload, PCIe0/EHCI bind, companion startup) so suspend cannot break
+	 * the sequence. Released once entering steady-state supervision.
+	 */
+	wakelock_acquire(WAKELOCK_BRINGUP);
 
 	if (strcmp(stage, "runtime") != 0) {
 	/* Unbind stale PCIe0 / EHCI */
@@ -609,6 +709,7 @@ int main(int argc, char **argv)
 	if (!usbfs[0]) {
 		logmsg("ERROR: 05c6:9008 did not enumerate");
 		dump_inputs();
+		release_and_arm_restart();
 		return 1;
 	}
 	logmsg("Stage 1 SUCCESS: Qualcomm PBL 05c6:9008 at %s", usbfs);
@@ -621,8 +722,10 @@ int main(int argc, char **argv)
 		rc = run_cmd(av);
 	}
 	logmsg("sahara exited rc=%d", rc);
-	if (rc != 0)
+	if (rc != 0) {
+		release_and_arm_restart();
 		return rc ? rc : 1;
+	}
 	if (!strcmp(stage, "sahara"))
 		return 0;
 	}
@@ -635,6 +738,7 @@ int main(int argc, char **argv)
 	}
 	if (i == 3000) {
 		logmsg("ERROR: MDM2AP_STATUS never went HIGH");
+		release_and_arm_restart();
 		return 1;
 	}
 	logmsg("MDM2AP_STATUS=1, enabling PCIe0 and binding...");
@@ -668,6 +772,7 @@ int main(int argc, char **argv)
 	if (!usbfs909e[0] || !file_exists("/dev/wwan0qmi0")) {
 		logmsg("ERROR: MHI/HSIC runtime devices missing (wwan0qmi0=%d, 909e=%s)",
 		       file_exists("/dev/wwan0qmi0"), usbfs909e[0] ? usbfs909e : "none");
+		release_and_arm_restart();
 		return 1;
 	}
 	logmsg("Runtime devices ready: 05c6:909e at %s, /dev/wwan0qmi0 present", usbfs909e);
@@ -694,9 +799,12 @@ int main(int argc, char **argv)
 		}
 		if (cpid < 0) {
 			logmsg("ERROR: fork companion failed");
+			release_and_arm_restart();
 			return 1;
 		}
 		msleep(400);
+		/* Allow deep sleep during steady-state companion supervision. */
+		wakelock_release(WAKELOCK_BRINGUP);
 		/*
 		 * Supervise the companion without restarting the whole modem.
 		 * After an AP suspend/resume the HSIC PHY/EHCI loses its state
@@ -729,6 +837,7 @@ int main(int argc, char **argv)
 				if (missing >= 6) {
 					logmsg("HSIC 909e missing %d ticks; rearming EHCI/HSIC_READY (attempt %d)",
 					       missing, rearmed + 1);
+					wakelock_acquire(WAKELOCK_BRINGUP);
 					write_file(EHCI_DRV "/unbind", EHCI_DEV);
 					msleep(10);
 					gpio_set_named("AP2MDM_HOSTRDY", 1);
@@ -740,10 +849,13 @@ int main(int argc, char **argv)
 					missing = 0;
 					rearmed++;
 					msleep(1500);
+					wakelock_release(WAKELOCK_BRINGUP);
 				}
 			}
 			msleep(500);
 		}
+		/* Cover init's respawn gap with an auto-expiring wakelock. */
+		wakelock_timed(WAKELOCK_RESTART, WAKELOCK_RESTART_MS);
 		(void)ef;
 	}
 	return 0;
